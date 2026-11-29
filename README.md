@@ -1,4 +1,4 @@
-﻿# JejakKBM
+# JejakKBM
 
 Sistem jurnal Kegiatan Belajar Mengajar (KBM) digital.
 
@@ -22,30 +22,27 @@ Jalankan dari folder utama proyek:
 
 ```powershell
 py -3.14 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements-dev.txt
+& ".\.venv\Scripts\python.exe" -m pip install -r requirements-dev.txt
 ```
 
-Jika environment sudah pernah dibuat, tidak perlu membuatnya lagi. Cukup aktifkan:
-
-```powershell
-.\.venv\Scripts\Activate.ps1
-```
+Jika environment sudah pernah dibuat, tidak perlu membuatnya lagi. **Aktivasi virtual environment tidak wajib**. Gunakan interpreter proyek secara langsung melalui `& ".\.venv\Scripts\python.exe"` agar PowerShell Execution Policy tidak menghalangi `Activate.ps1` dan perintah selalu memakai dependency proyek.
 
 ## Menyiapkan database
 
+Database aktif selalu berada di file `jejak_kbm.db` pada folder utama proyek (`JejakKBM/jejak_kbm.db`). Lokasinya tidak bergantung pada folder kerja terminal saat backend dijalankan. Jangan membuat atau mengedit file database lain di dalam `backend/`.
+
 ```powershell
-python backend/create_db.py
+& ".\.venv\Scripts\python.exe" backend/create_db.py
 ```
 
-Perintah tersebut membuat file `jejak_kbm.db` dan tabel yang diperlukan jika belum tersedia, termasuk data pengguna, kelas, petugas kelas, dan jadwal.
+Perintah tersebut membuat file `jejak_kbm.db` dan tabel yang diperlukan jika belum tersedia, termasuk data pengguna, kelas, petugas kelas, dan jadwal. Untuk melihat isi tabel secara visual, buka file `jejak_kbm.db` menggunakan aplikasi DB Browser for SQLite. Jangan mengedit atau menghapus record saat server berjalan; gunakan aplikasi JejakKBM atau backup sebelum perubahan database langsung.
 
 ## Mengisi data contoh (opsional)
 
 Setelah database disiapkan, jalankan:
 
 ```powershell
-python backend/seed_demo.py
+& ".\.venv\Scripts\python.exe" backend/seed_demo.py
 ```
 
 Perintah ini membuat akun demo (`demo_admin`, `demo_guru`, `demo_petugas`), kelas, satu siswa, mata pelajaran, jadwal dua JP pada hari Senin, dan penugasan piket untuk Senin terdekat. Hasil perintah menampilkan ID akun, ID kelas, ID siswa, dan tanggal piket. Aman dijalankan berulang kali karena data yang sudah ada tidak dibuat ulang. Akun demo belum memiliki password; gunakan `demo_admin` saat membuat admin pertama melalui `/auth/bootstrap`, lalu admin mengatur password guru dan petugas melalui endpoint admin. Gunakan hanya untuk database latihan, bukan data sekolah sungguhan.
@@ -53,7 +50,7 @@ Perintah ini membuat akun demo (`demo_admin`, `demo_guru`, `demo_petugas`), kela
 ## Menjalankan API
 
 ```powershell
-python -m uvicorn app.main:app --app-dir backend --reload
+& ".\.venv\Scripts\python.exe" -m uvicorn app.main:app --app-dir backend --reload
 ```
 
 Dokumentasi API tersedia di http://127.0.0.1:8000/docs.
@@ -113,7 +110,7 @@ Dokumentasi API tersedia di http://127.0.0.1:8000/docs.
 ## Menjalankan tes
 
 ```powershell
-python -m pytest -q
+& ".\.venv\Scripts\python.exe" -m pytest -q
 ```
 
 ## Login pertama kali
@@ -123,7 +120,7 @@ python -m pytest -q
 
 ```powershell
 $env:JEJAKKBM_ENV = "production"
-$env:JEJAKKBM_SECRET_KEY = (python -c "import secrets; print(secrets.token_urlsafe(48))")
+$env:JEJAKKBM_SECRET_KEY = (& ".\.venv\Scripts\python.exe" -c "import secrets; print(secrets.token_urlsafe(48))")
 ```
 
 Secret production wajib minimal 32 karakter. Simpan nilainya dengan aman dan gunakan secret yang sama setiap kali server dimulai ulang. Mengganti secret akan membuat token login lama tidak valid.
@@ -150,7 +147,7 @@ Secret production wajib minimal 32 karakter. Simpan nilainya dengan aman dan gun
 - Password disimpan menggunakan PBKDF2-HMAC-SHA256. Token berlaku 8 jam; logout dan penggantian password membatalkan token lama.
 - `POST /auth/bootstrap` hanya dapat berhasil sebelum admin ber-password pertama dibuat.
 - Audit log mencatat pembuatan jurnal, sesi, absensi, pengiriman, review, revisi, penugasan piket. Hanya admin yang dapat membaca audit log.
-- Data demo dapat dibuat dengan `python backend/seed_demo.py`; gunakan hanya pada database latihan.
+- Data demo dapat dibuat dengan `& ".\.venv\Scripts\python.exe" backend/seed_demo.py`; gunakan hanya pada database latihan.
 - File database lokal tidak dimasukkan ke Git.
 - Jangan gunakan data pribadi siswa sungguhan untuk pengujian.
 - Penugasan petugas utama belum menyediakan fitur pergantian petugas.
@@ -242,10 +239,12 @@ Secret production wajib minimal 32 karakter. Simpan nilainya dengan aman dan gun
 ### Laporan administrasi dan rekap KBM
 
 - `GET /reports/class-attendance-matrix?class_id=1&start_date=YYYY-MM-DD&end_date=YYYY-MM-DD` menampilkan rekap absensi anonim berdasarkan nomor absen dan tanggal. Kode: H hadir, S sakit, I izin, D dispensasi, A alpa, dan - belum ada catatan.
+- Ekspor matriks tersedia melalui `/reports/class-attendance-matrix.xlsx` dan `/reports/class-attendance-matrix.pdf` dengan filter kelas dan tanggal yang sama. PDF membagi tanggal menjadi blok maksimal 28 hari agar tabel tetap terbaca.
 - `GET /reports/kbm-implementation?start_date=YYYY-MM-DD&end_date=YYYY-MM-DD` menampilkan ringkasan pelaksanaan KBM seluruh kelas. Tambahkan `&class_id=1` untuk satu kelas.
 - Rekap KBM memuat JP terjadwal, JP yang tercatat dalam sesi jurnal, persentase pelaksanaan, jumlah jurnal, sesi, jurnal yang sudah disubmit, dan jurnal disetujui.
 - Ekspor tersedia melalui `/reports/kbm-implementation.csv`, `/reports/kbm-implementation.xlsx`, dan `/reports/kbm-implementation.pdf` dengan parameter tanggal dan kelas yang sama.
 - GUI admin menyediakan filter tanggal/kelas, tampilan tabel rekap, serta tombol ekspor CSV, Excel, dan PDF.
+- GUI admin juga menyediakan tombol ekspor Excel dan PDF pada bagian rekap absensi per nomor absen.
 - Semua laporan administrasi hanya dapat dibuka oleh akun admin. Rentang laporan maksimal 366 hari.
 - Catatan perhitungan: JP terjadwal dihitung dari jadwal mingguan pada rentang tanggal. Hari libur dan perubahan jadwal khusus belum dikurangi, sehingga persentase adalah indikator berdasarkan jadwal rutin, bukan absensi kalender sekolah resmi.
 - Endpoint `/reports/attendance` dan `/reports/attendance.csv` adalah laporan kompatibilitas untuk data absensi siswa bernama yang lama; gunakan matriks nomor absen untuk alur absensi anonim yang sekarang.
@@ -261,29 +260,27 @@ Secret production wajib minimal 32 karakter. Simpan nilainya dengan aman dan gun
 
 ## GUI Python (Flet)
 
-GUI menggunakan Python + Flet. Tidak ada file HTML, CSS, atau JavaScript yang ditulis sebagai source GUI project. Flet mengurus tampilan browser, sementara kode UI tetap berada di `frontend/app.py`.
+GUI menggunakan Python + Flet. Tidak ada file HTML, CSS, atau JavaScript yang ditulis sebagai source GUI project. Flet mengurus tampilan browser, sementara kode UI tetap berada di `frontend/app.py`. Tampilan jadwal mengajar guru diperbarui otomatis setiap 30 detik, tetap tersedia tombol pembaruan manual, dan proses refresh tidak memblokir UI saat menunggu API.
 
 ## Menjalankan aplikasi GUI (Python Flet)
 
 JejakKBM menggunakan Flet untuk GUI. Kode tampilan berada di `frontend/app.py` dan ditulis dengan Python. FastAPI tetap menjadi backend dan SQLite menjadi database.
 
-1. Buka terminal pertama di folder utama project, aktifkan virtual environment, lalu jalankan backend:
+1. Buka terminal pertama di folder utama project, lalu jalankan backend menggunakan Python dari virtual environment proyek:
 
    ```powershell
-   .\.venv\Scripts\Activate.ps1
-   python -m uvicorn app.main:app --app-dir backend --reload
+   & ".\.venv\Scripts\python.exe" -m uvicorn app.main:app --app-dir backend --reload
    ```
 
-2. Buka terminal kedua di folder utama project, aktifkan virtual environment, lalu jalankan GUI:
+2. Buka terminal kedua di folder utama project, lalu jalankan GUI:
 
    ```powershell
-   .\.venv\Scripts\Activate.ps1
-   python -m frontend.app
+   & ".\.venv\Scripts\python.exe" -m frontend.app
    ```
 
-3. GUI terbuka melalui browser di `http://127.0.0.1:8550/JejakKBM`. Dokumentasi API tersedia di `http://127.0.0.1:8000/docs`.
+3. Untuk pengujian lokal, GUI dibuka melalui `http://127.0.0.1:8550/JejakKBM`. Backend menggunakan `http://127.0.0.1:8000`; dokumentasi API tersedia di `http://127.0.0.1:8000/docs`. Jangan gunakan `0.0.0.0` sebagai alamat browser: alamat tersebut hanya digunakan sebagai alamat bind server saat akses jaringan lokal dikonfigurasi.
 
-Jika dependency belum terpasang, jalankan `python -m pip install -r requirements.txt`. Pada penggunaan pertama, buat admin melalui bagian **Setup awal** di layar login. Setelah itu admin dapat membuat akun pengguna dan mengatur password awalnya.
+Jika dependency belum terpasang, jalankan `& ".\.venv\Scripts\python.exe" -m pip install -r requirements.txt`. Pada penggunaan pertama, buat admin melalui bagian **Setup awal** di layar login. Setelah itu admin dapat membuat akun pengguna dan mengatur password awalnya.
 
 
 ### Backup dan restore database SQLite
@@ -293,13 +290,13 @@ Jalankan perintah dari folder utama proyek. File backup disimpan di folder `back
 Membuat backup:
 
 ```powershell
-python backend/manage_database.py backup
+& ".\.venv\Scripts\python.exe" backend/manage_database.py backup
 ```
 
 Melihat daftar backup:
 
 ```powershell
-python backend/manage_database.py list
+& ".\.venv\Scripts\python.exe" backend/manage_database.py list
 ```
 
 Memulihkan backup:
@@ -309,7 +306,7 @@ Memulihkan backup:
 3. Jalankan restore menggunakan nama file yang tepat:
 
 ```powershell
-python backend/manage_database.py restore NAMA_FILE_BACKUP.db --confirm
+& ".\.venv\Scripts\python.exe" backend/manage_database.py restore NAMA_FILE_BACKUP.db --confirm
 ```
 
 Sebelum mengganti database aktif, utilitas akan membuat backup pengaman dengan label `before_restore`. File backup juga diperiksa menggunakan `PRAGMA integrity_check`. Jika pemeriksaan gagal, proses restore dibatalkan dan database aktif tidak diganti.

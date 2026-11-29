@@ -367,6 +367,36 @@ def test_schedule_slot_rejects_duplicate_order(client):
     assert second_response.status_code == 409
 
 
+def test_same_jp_number_is_allowed_on_different_days(client):
+    classroom = create_classroom(client, "X TKJ 1")
+    class_id = classroom.json()["id"]
+    monday = {
+        "day_of_week": "Monday",
+        "slot_order": 1,
+        "jp_number": 1,
+        "start_time": "07:00",
+        "end_time": "07:45",
+        "slot_type": "LESSON",
+    }
+
+    monday_response = client.post(
+        f"/classes/{class_id}/schedule-slots", json=monday
+    )
+    tuesday_response = client.post(
+        f"/classes/{class_id}/schedule-slots",
+        json={**monday, "day_of_week": "Tuesday"},
+    )
+
+    assert monday_response.status_code == 201
+    assert tuesday_response.status_code == 201
+    assert client.get(
+        f"/classes/{class_id}/schedule-slots?day=Monday"
+    ).json()[0]["jp_number"] == 1
+    assert client.get(
+        f"/classes/{class_id}/schedule-slots?day=Tuesday"
+    ).json()[0]["jp_number"] == 1
+
+
 def test_schedule_slot_can_be_updated_and_deleted(client):
     classroom = create_classroom(client, "X TKJ 1")
     class_id = classroom.json()["id"]
@@ -2030,6 +2060,20 @@ def test_class_attendance_matrix_returns_number_by_date(client):
     assert result["attendance_numbers"][1]["days"]["2026-11-23"] == "S"
     assert result["attendance_numbers"][0]["days"]["2026-11-24"] == "-"
 
+    excel = client.get(
+        "/reports/class-attendance-matrix.xlsx"
+        "?class_id=1&start_date=2026-11-23&end_date=2026-11-24"
+    )
+    pdf = client.get(
+        "/reports/class-attendance-matrix.pdf"
+        "?class_id=1&start_date=2026-11-23&end_date=2026-11-24"
+    )
+    assert excel.status_code == 200
+    assert excel.content[:2] == b"PK"
+    assert "attachment; filename=\"rekap_absensi_1_2026-11-23_2026-11-24.xlsx\"" in excel.headers["content-disposition"]
+    assert pdf.status_code == 200
+    assert pdf.content.startswith(b"%PDF")
+
 
 def test_attendance_report_and_csv_export(client):
     session, teacher, student, slot_ids = setup_session_with_student(client)
@@ -2402,6 +2446,16 @@ def test_class_officer_cannot_access_another_classes_journal(client):
         "?start_date=2026-11-23&end_date=2026-11-25",
         headers=headers,
     )
+    matrix_excel = client.get(
+        f"/reports/class-attendance-matrix.xlsx?class_id={first_class['id']}"
+        "&start_date=2026-11-23&end_date=2026-11-25",
+        headers=headers,
+    )
+    matrix_pdf = client.get(
+        f"/reports/class-attendance-matrix.pdf?class_id={first_class['id']}"
+        "&start_date=2026-11-23&end_date=2026-11-25",
+        headers=headers,
+    )
 
     assert detail.status_code == 403
     assert journal_list.status_code == 200
@@ -2409,3 +2463,278 @@ def test_class_officer_cannot_access_another_classes_journal(client):
     assert dashboard.status_code == 403
     assert roster.status_code == 403
     assert admin_report.status_code == 403
+    assert matrix_excel.status_code == 403
+    assert matrix_pdf.status_code == 403
+
+
+
+def test_end_to_end_anonymous_attendance_submit_and_duty_approval(client):
+    journal, teacher, slot_ids = setup_journal_with_two_lesson_slots(client)
+    session = client.post(f"/journals/{journal['id']}/sessions", json={
+        "slot_ids": slot_ids,
+        "teacher_id": teacher["id"],
+        "material": "Materi pembelajaran untuk alur MVP",
+        "actual_start_time": "08:35",
+        "actual_end_time": "09:55",
+    })
+    assert session.status_code == 201
+    session_id = session.json()["id"]
+
+    roster = client.put("/classes/1/roster", json={"roster_size": 3})
+    assert roster.status_code == 200
+    assert [item["attendance_number"] for item in roster.json()] == [1, 2, 3]
+
+    for slot_id in slot_ids:
+        recorded = client.post(
+            f"/journal-sessions/{session_id}/class-attendance",
+            json={
+                "slot_id": slot_id,
+                "teacher_id": teacher["id"],
+                "records": [
+                    {"attendance_number": 1, "attendance_status": "PRESENT"},
+                    {"attendance_number": 2, "attendance_status": "SICK"},
+                    {"attendance_number": 3, "attendance_status": "ABSENT"},
+                ],
+            },
+        )
+        assert recorded.status_code == 201
+        assert len(recorded.json()) == 3
+
+    attendance = client.get(
+        f"/journal-sessions/{session_id}/class-attendance"
+    )
+    assert attendance.status_code == 200
+    assert len(attendance.json()) == 6
+
+    completeness = client.get(
+        f"/journal-sessions/{session_id}/attendance/completeness"
+    )
+    assert completeness.status_code == 200
+    completeness_by_slot = {
+        item["slot_id"]: item for item in completeness.json()
+    }
+    assert len(completeness_by_slot) == 2
+    assert all(item["missing_count"] == 0 for item in completeness_by_slot.values())
+    assert all(item["recorded_count"] == 3 for item in completeness_by_slot.values())
+
+    admin = create_user(client, "admin_e2e_duty", role="admin").json()
+    duty = client.post("/duty-rosters", json={
+        "duty_date": "2026-11-23",
+        "teacher_user_id": teacher["id"],
+        "assigned_by_user_id": admin["id"],
+    })
+    assert duty.status_code == 201
+
+    submitted = client.post(
+        f"/journals/{journal['id']}/submit",
+        json={"officer_user_id": 1},
+    )
+    assert submitted.status_code == 200
+    assert submitted.json()["status"] == "SUBMITTED"
+
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        id=teacher["id"], role="teacher", is_active=True,
+    )
+    inbox = client.get("/reviews/inbox")
+    assert inbox.status_code == 200
+    assert any(item["id"] == journal["id"] for item in inbox.json())
+
+    reviewed = client.post(f"/journals/{journal['id']}/review", json={
+        "reviewer_user_id": teacher["id"],
+        "decision": "APPROVE",
+        "notes": "Data jurnal dan absensi lengkap.",
+    })
+    assert reviewed.status_code == 201
+    assert reviewed.json()["decision"] == "APPROVE"
+    assert client.get(f"/journals/{journal['id']}").json()["status"] == "APPROVED"
+
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        id=1, role="class_officer", is_active=True,
+    )
+    notifications = client.get("/notifications?user_id=1")
+    assert notifications.status_code == 200
+    assert any(
+        item["notification_type"] == "JOURNAL_APPROVED"
+        for item in notifications.json()
+    )
+    history = client.get(f"/journals/{journal['id']}/reviews")
+    assert history.status_code == 200
+    assert len(history.json()) == 1
+    assert history.json()[0]["decision"] == "APPROVE"
+
+
+def test_deactivating_user_invalidates_existing_bearer_token(client):
+    client.post("/auth/bootstrap", json={
+        "username": "admin_deactivation",
+        "full_name": "Admin Deactivation",
+        "password": "password-admin-123",
+    })
+    admin_login = client.post("/auth/login", json={
+        "username": "admin_deactivation",
+        "password": "password-admin-123",
+    })
+    assert admin_login.status_code == 200
+    admin_headers = {
+        "Authorization": f"Bearer {admin_login.json()['access_token']}"
+    }
+    app.dependency_overrides.pop(get_current_user, None)
+
+    created = client.post("/users", json={
+        "username": "teacher_to_deactivate",
+        "full_name": "Teacher To Deactivate",
+        "role": "teacher",
+    }, headers=admin_headers)
+    assert created.status_code == 201
+    teacher_id = created.json()["id"]
+
+    password_set = client.put(
+        f"/users/{teacher_id}/password",
+        json={"password": "password-teacher-123"},
+        headers=admin_headers,
+    )
+    assert password_set.status_code == 200
+
+    teacher_login = client.post("/auth/login", json={
+        "username": "teacher_to_deactivate",
+        "password": "password-teacher-123",
+    })
+    assert teacher_login.status_code == 200
+    teacher_headers = {
+        "Authorization": f"Bearer {teacher_login.json()['access_token']}"
+    }
+    assert client.get("/auth/me", headers=teacher_headers).status_code == 200
+
+    deactivated = client.delete(f"/users/{teacher_id}", headers=admin_headers)
+    assert deactivated.status_code == 200
+    assert deactivated.json()["is_active"] is False
+    assert client.get("/auth/me", headers=teacher_headers).status_code == 401
+    assert client.post("/auth/login", json={
+        "username": "teacher_to_deactivate",
+        "password": "password-teacher-123",
+    }).status_code == 401
+
+
+
+def test_daily_schedule_rejects_unassigned_teacher_and_allows_session_teacher(client):
+    session, assigned_teacher, _student, _slot_ids = setup_session_with_student(client)
+    unrelated_teacher = create_user(
+        client, "guru_daily_schedule_unassigned", role="teacher"
+    ).json()
+
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        id=unrelated_teacher["id"], username=unrelated_teacher["username"],
+        full_name=unrelated_teacher["full_name"], role="teacher",
+        is_active=True, password_hash=None, token_version=0,
+    )
+    forbidden = client.get(
+        "/classes/1/daily-schedule?on_date=2026-11-23"
+    )
+
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        id=assigned_teacher["id"], username=assigned_teacher["username"],
+        full_name=assigned_teacher["full_name"], role="teacher",
+        is_active=True, password_hash=None, token_version=0,
+    )
+    allowed = client.get(
+        "/classes/1/daily-schedule?on_date=2026-11-23"
+    )
+
+    assert forbidden.status_code == 403
+    assert allowed.status_code == 200
+    assert allowed.json()["journal_id"] == session["journal_id"]
+
+
+# Track C3: akses lintas akun/kelas dan batas perubahan data.
+def test_class_officer_cannot_submit_another_class_journal(client):
+    first_class = create_classroom(client, "X TKJ 1").json()
+    second_class = create_classroom(client, "X TKJ 2").json()
+    first_officer = create_user(client, "petugas_c3_1").json()
+    second_officer = create_user(client, "petugas_c3_2").json()
+    create_officer_period(client, first_class["id"], first_officer["id"])
+    create_officer_period(client, second_class["id"], second_officer["id"])
+    other_journal = client.post("/journals", json={
+        "class_id": second_class["id"],
+        "journal_date": "2026-11-23",
+        "officer_user_id": second_officer["id"],
+    }).json()
+
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        id=first_officer["id"], role="class_officer", is_active=True,
+    )
+    response = client.post(
+        f"/journals/{other_journal['id']}/submit",
+        json={"officer_user_id": first_officer["id"]},
+    )
+
+    assert response.status_code == 403
+
+
+def test_teacher_cannot_update_another_teachers_session_or_attendance(client):
+    session, teacher, student, slot_ids = setup_session_with_student(client)
+    other_teacher = create_user(client, "guru_c3_lain", role="teacher").json()
+    attendance = client.post(
+        f"/journal-sessions/{session['id']}/attendance",
+        json={
+            "slot_id": slot_ids[0],
+            "student_id": student["id"],
+            "teacher_id": teacher["id"],
+            "attendance_status": "PRESENT",
+        },
+    )
+    assert attendance.status_code == 201
+
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        id=other_teacher["id"], role="teacher", is_active=True,
+    )
+    update_session = client.put(
+        f"/journal-sessions/{session['id']}",
+        json={
+            "material": "Materi diubah pihak lain",
+            "actual_start_time": "08:35",
+            "actual_end_time": "09:55",
+        },
+    )
+    update_attendance = client.put(
+        f"/attendance/{attendance.json()['id']}",
+        json={
+            "teacher_id": other_teacher["id"],
+            "attendance_status": "ABSENT",
+        },
+    )
+
+    assert update_session.status_code == 403
+    assert update_attendance.status_code == 403
+
+
+def test_non_duty_teacher_cannot_review_submitted_journal(client):
+    session, duty_teacher = submit_ready_journal(client)
+    other_teacher = create_user(client, "guru_bukan_piket_c3", role="teacher").json()
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        id=other_teacher["id"], role="teacher", is_active=True,
+    )
+
+    response = client.post(
+        f"/journals/{session['journal_id']}/review",
+        json={"reviewer_user_id": other_teacher["id"], "decision": "APPROVE"},
+    )
+
+    assert response.status_code == 403
+
+
+def test_user_cannot_read_or_mark_another_users_notification(client):
+    session, duty_teacher = submit_ready_journal(client)
+    notification = client.get(
+        f"/notifications?user_id={duty_teacher['id']}"
+    ).json()[0]
+    other_teacher = create_user(client, "guru_notif_c3", role="teacher").json()
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        id=other_teacher["id"], role="teacher", is_active=True,
+    )
+
+    read_list = client.get(f"/notifications?user_id={duty_teacher['id']}")
+    mark_read = client.put(
+        f"/notifications/{notification['id']}/read?user_id={duty_teacher['id']}"
+    )
+
+    assert read_list.status_code == 403
+    assert mark_read.status_code == 403

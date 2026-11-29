@@ -1,8 +1,12 @@
+from pathlib import Path
+
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
-# SQLite dipakai untuk pengembangan lokal agar setup tetap sederhana.
-DATABASE_URL = "sqlite:///./jejak_kbm.db"
+# Selalu gunakan database di root proyek, tidak bergantung pada working directory.
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DATABASE_PATH = PROJECT_ROOT / "jejak_kbm.db"
+DATABASE_URL = f"sqlite:///{DATABASE_PATH.as_posix()}"
 
 engine = create_engine(
     DATABASE_URL,

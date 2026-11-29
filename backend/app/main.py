@@ -1418,11 +1418,45 @@ def get_daily_schedule(
     class_id: int,
     on_date: date | None = None,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     selected_date = on_date or date.today()
     classroom = db.query(Classroom).filter(Classroom.id == class_id).first()
     if classroom is None:
         raise HTTPException(status_code=404, detail="Kelas tidak ditemukan.")
+
+    journal = db.query(DailyJournal).filter(
+        DailyJournal.class_id == class_id,
+        DailyJournal.journal_date == selected_date,
+    ).first()
+    if journal is not None:
+        ensure_journal_access(db, journal, current_user)
+    elif current_user.role == "class_officer":
+        assignment = db.query(ClassOfficerPeriod.id).filter(
+            ClassOfficerPeriod.class_id == class_id,
+            ClassOfficerPeriod.user_id == current_user.id,
+            ClassOfficerPeriod.start_date <= selected_date,
+            (ClassOfficerPeriod.end_date.is_(None))
+            | (ClassOfficerPeriod.end_date >= selected_date),
+        ).first()
+        if assignment is None:
+            raise HTTPException(status_code=403, detail="Anda tidak memiliki akses ke kelas ini.")
+    elif current_user.role == "teacher":
+        scheduled = db.query(ScheduleTeacherAssignment.slot_id).join(
+            ScheduleSlot, ScheduleSlot.id == ScheduleTeacherAssignment.slot_id
+        ).filter(
+            ScheduleTeacherAssignment.teacher_id == current_user.id,
+            ScheduleSlot.class_id == class_id,
+            ScheduleSlot.day_of_week == selected_date.strftime("%A"),
+        ).first()
+        is_duty = db.query(DutyRoster.id).filter(
+            DutyRoster.teacher_user_id == current_user.id,
+            DutyRoster.duty_date == selected_date,
+        ).first()
+        if not scheduled and not is_duty:
+            raise HTTPException(status_code=403, detail="Anda tidak memiliki akses ke kelas ini.")
+    elif current_user.role != "admin":
+        raise HTTPException(status_code=403, detail="Role tidak memiliki akses ke jadwal kelas.")
 
     day_name = selected_date.strftime("%A")
     schedule_slots = db.query(ScheduleSlot).filter(
@@ -3104,6 +3138,138 @@ def get_class_attendance_matrix(
         ],
         "legend": {"H": "Hadir", "S": "Sakit", "I": "Izin", "D": "Dispensasi", "A": "Alpa", "-": "Belum ada catatan"},
     }
+
+
+@app.get(
+    "/reports/class-attendance-matrix.xlsx",
+    tags=["Reports"],
+    dependencies=[Depends(require_roles("admin"))],
+)
+def export_class_attendance_matrix_xlsx(
+    class_id: int,
+    start_date: date,
+    end_date: date,
+    db: Session = Depends(get_db),
+):
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+
+    report = get_class_attendance_matrix(class_id, start_date, end_date, db)
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Rekap Absensi"
+    sheet.append(["REKAP ABSENSI KELAS"])
+    sheet.append([f"Kelas: {report['class_name']}"])
+    sheet.append([f"Periode: {start_date} s.d. {end_date}"])
+    sheet.append([])
+    sheet.append(["No. Absen"] + [day.strftime("%d-%m-%Y") for day in report["dates"]])
+    for item in report["attendance_numbers"]:
+        sheet.append([
+            item["attendance_number"],
+            *[item["days"][day.isoformat()] for day in report["dates"]],
+        ])
+    attendance_last_row = sheet.max_row
+
+    last_column = max(1, len(report["dates"]) + 1)
+    sheet.merge_cells(start_row=1, start_column=1, end_row=1, end_column=last_column)
+    sheet.cell(row=1, column=1).font = Font(bold=True, size=16)
+    for cell in sheet[5]:
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor="34495E")
+        cell.alignment = Alignment(horizontal="center")
+    for row in sheet.iter_rows(min_row=6, max_row=sheet.max_row):
+        for cell in row:
+            cell.alignment = Alignment(horizontal="center")
+    sheet.column_dimensions["A"].width = 14
+    for column in range(2, last_column + 1):
+        sheet.column_dimensions[sheet.cell(row=5, column=column).column_letter].width = 13
+    legend_row = sheet.max_row + 2
+    sheet.cell(row=legend_row, column=1, value="Keterangan")
+    sheet.cell(row=legend_row, column=1).font = Font(bold=True)
+    for offset, (code, label) in enumerate(report["legend"].items(), start=1):
+        sheet.cell(row=legend_row + offset, column=1, value=code)
+        sheet.cell(row=legend_row + offset, column=2, value=label)
+    sheet.freeze_panes = "B6"
+    if attendance_last_row >= 6:
+        sheet.auto_filter.ref = f"A5:{sheet.cell(row=attendance_last_row, column=last_column).coordinate}"
+
+    output = BytesIO()
+    workbook.save(output)
+    filename = f"rekap_absensi_{class_id}_{start_date}_{end_date}.xlsx"
+    return Response(
+        content=output.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get(
+    "/reports/class-attendance-matrix.pdf",
+    tags=["Reports"],
+    dependencies=[Depends(require_roles("admin"))],
+)
+def export_class_attendance_matrix_pdf(
+    class_id: int,
+    start_date: date,
+    end_date: date,
+    db: Session = Depends(get_db),
+):
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.lib.units import mm
+    from reportlab.platypus import LongTable, Paragraph, SimpleDocTemplate, Spacer, TableStyle
+
+    report = get_class_attendance_matrix(class_id, start_date, end_date, db)
+    output = BytesIO()
+    document = SimpleDocTemplate(
+        output, pagesize=landscape(A4),
+        rightMargin=8 * mm, leftMargin=8 * mm,
+        topMargin=10 * mm, bottomMargin=10 * mm,
+    )
+    styles = getSampleStyleSheet()
+    elements = [
+        Paragraph("Rekap Absensi Kelas", styles["Title"]),
+        Paragraph(f"Kelas: {report['class_name']}", styles["Normal"]),
+        Paragraph(f"Periode: {start_date} s.d. {end_date}", styles["Normal"]),
+        Spacer(1, 5 * mm),
+    ]
+    # Pecah kolom tanggal menjadi blok maksimal 28 hari agar PDF tetap terbaca.
+    for chunk_start in range(0, len(report["dates"]), 28):
+        chunk_dates = report["dates"][chunk_start:chunk_start + 28]
+        data = [["No. Absen"] + [day.strftime("%d-%m-%Y") for day in chunk_dates]]
+        for item in report["attendance_numbers"]:
+            data.append([
+                str(item["attendance_number"]),
+                *[item["days"][day.isoformat()] for day in chunk_dates],
+            ])
+        elements.append(Paragraph(
+            f"Tanggal {chunk_dates[0].strftime('%d-%m-%Y')} s.d. {chunk_dates[-1].strftime('%d-%m-%Y')}",
+            styles["Heading3"],
+        ))
+        table = LongTable(data, repeatRows=1, hAlign="LEFT")
+        table.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#34495E")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("FONTSIZE", (0, 0), (-1, -1), 7),
+            ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+            ("GRID", (0, 0), (-1, -1), 0.35, colors.grey),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#EEF2F5")]),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ]))
+        elements.append(table)
+        elements.append(Spacer(1, 4 * mm))
+    legend_text = " | ".join(f"{code}: {label}" for code, label in report["legend"].items())
+    elements.append(Paragraph(legend_text, styles["Normal"]))
+    document.build(elements)
+    filename = f"rekap_absensi_{class_id}_{start_date}_{end_date}.pdf"
+    return Response(
+        content=output.getvalue(),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @app.get(

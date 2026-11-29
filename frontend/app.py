@@ -1,5 +1,6 @@
 """Antarmuka JejakKBM menggunakan Python dan Flet."""
 
+import asyncio
 from datetime import date
 
 import flet as ft
@@ -7,13 +8,49 @@ import flet as ft
 from frontend.api import ApiClient
 
 
+def suggest_next_schedule_values(slots):
+    """Suggest the next order, JP number, and time for a class/day schedule."""
+    next_order = max((slot["slot_order"] for slot in slots), default=0) + 1
+    jp_numbers = [
+        slot["jp_number"] for slot in slots
+        if slot.get("jp_number") is not None
+    ]
+    next_jp = max(jp_numbers, default=0) + 1
+
+    if slots:
+        last_end = max(slot["end_time"] for slot in slots)
+        hour, minute = (int(part) for part in last_end.split(":"))
+        start_minutes = hour * 60 + minute
+    else:
+        start_minutes = 7 * 60
+
+    end_minutes = start_minutes + 45
+
+    def format_time(total_minutes):
+        return f"{total_minutes // 60:02d}:{total_minutes % 60:02d}"
+
+    return {
+        "slot_order": next_order,
+        "jp_number": next_jp,
+        "start_time": format_time(start_minutes),
+        "end_time": format_time(end_minutes),
+    }
+
+
 def main(page: ft.Page):
     api = ApiClient()
+    # Flet 0.86 registers FilePicker as a Service on the root view.
+    # Keep one instance for all report exports to avoid duplicate services
+    # whenever the role dashboard is rebuilt.
+    file_picker = ft.FilePicker()
+    page.services.append(file_picker)
     page.title = "JejakKBM"
     page.theme_mode = ft.ThemeMode.LIGHT
-    page.padding = 24
-    page.window_min_width = 900
-    page.window_min_height = 650
+    page.theme = ft.Theme(color_scheme_seed=ft.Colors.BLUE_700)
+    page.bgcolor = ft.Colors.GREY_50
+    page.padding = 20
+    page.window_min_width = 360
+    page.window_min_height = 600
     page.scroll = ft.ScrollMode.AUTO
 
     def notify(message, error=False):
@@ -24,10 +61,14 @@ def main(page: ft.Page):
         page.snack_bar.open = True
         page.update()
 
+    def responsive_width(desired=320):
+        available = page.width - 60 if page.width and page.width > 60 else desired
+        return min(desired, available)
+
     def field(label, value="", password=False, width=320, multiline=False):
         return ft.TextField(
             label=label, value=value, password=password, can_reveal_password=password,
-            width=width, multiline=multiline,
+            width=responsive_width(width), multiline=multiline,
         )
 
     def button(label, action, primary=False):
@@ -48,13 +89,18 @@ def main(page: ft.Page):
     def panel(title, controls):
         return ft.Container(
             content=ft.Column(
-                [ft.Text(title, size=18, weight=ft.FontWeight.BOLD), *controls],
-                spacing=12,
+                [
+                    ft.Text(title, size=19, weight=ft.FontWeight.BOLD),
+                    ft.Divider(color=ft.Colors.GREY_200),
+                    *controls,
+                ],
+                spacing=14,
             ),
-            padding=18,
-            border=ft.Border.all(1, ft.Colors.GREY_300),
-            border_radius=12,
-            width=760,
+            padding=22,
+            bgcolor=ft.Colors.WHITE,
+            border=ft.Border.all(1, ft.Colors.GREY_200),
+            border_radius=16,
+            width=None,
         )
 
     def show_login(message=None):
@@ -88,23 +134,43 @@ def main(page: ft.Page):
 
         page.add(
             ft.Container(
-                content=ft.Column(
-                    [
-                        ft.Text("JejakKBM", size=34, weight=ft.FontWeight.BOLD),
-                        ft.Text("Sistem Jurnal Kegiatan Belajar Mengajar"),
-                        ft.Divider(),
-                        username, password,
-                        button("Masuk", login, True),
-                        ft.Divider(),
-                        ft.Text("Setup awal (hanya jika admin belum dibuat)", weight=ft.FontWeight.BOLD),
-                        full_name, admin_password,
-                        button("Buat admin pertama", bootstrap),
-                        ft.Text(
-                            message or "Pastikan backend FastAPI sudah aktif di http://127.0.0.1:8000",
-                            color=ft.Colors.GREY_700,
-                        ),
-                    ],
-                    width=420, spacing=14,
+                content=ft.Container(
+                    content=ft.Column(
+                        [
+                            ft.Text("JejakKBM", size=36, weight=ft.FontWeight.BOLD),
+                            ft.Text(
+                                "Jurnal Kegiatan Belajar Mengajar Digital",
+                                color=ft.Colors.GREY_700,
+                            ),
+                            ft.Divider(color=ft.Colors.GREY_200),
+                            ft.Text("Masuk ke akun", size=18, weight=ft.FontWeight.BOLD),
+                            username, password,
+                            button("Masuk", login, True),
+                            ft.Divider(color=ft.Colors.GREY_200),
+                            ft.Text(
+                                "Setup awal administrator",
+                                weight=ft.FontWeight.BOLD,
+                            ),
+                            ft.Text(
+                                "Gunakan hanya jika belum ada admin yang dibuat.",
+                                size=12,
+                                color=ft.Colors.GREY_700,
+                            ),
+                            full_name, admin_password,
+                            button("Buat admin pertama", bootstrap),
+                            ft.Text(
+                                message or "Pastikan backend FastAPI aktif di http://127.0.0.1:8000.",
+                                color=ft.Colors.GREY_700,
+                                size=12,
+                            ),
+                        ],
+                        width=420,
+                        spacing=14,
+                    ),
+                    padding=30,
+                    bgcolor=ft.Colors.WHITE,
+                    border=ft.Border.all(1, ft.Colors.GREY_200),
+                    border_radius=18,
                 ),
                 alignment=ft.Alignment.CENTER,
                 expand=True,
@@ -125,36 +191,44 @@ def main(page: ft.Page):
             api.token = None
             show_login("Kamu sudah logout.")
 
-        def load_data(path, params=None):
+        def load_data(path, params=None, fallback=None):
             try:
                 return api.get(path, params)
             except Exception as error:
                 notify(str(error), True)
-                return []
+                return [] if fallback is None else fallback
+
+        sections = []
 
         def section(title, controls):
-            page.add(panel(title, controls))
+            sections.append((title, panel(title, controls)))
 
-        page.add(
-            ft.Row(
-                [
-                    ft.Column(
-                        [
-                            ft.Text("JejakKBM", size=27, weight=ft.FontWeight.BOLD),
-                            ft.Text(f"{name} • {role.replace('_', ' ').title()}"),
-                        ],
-                        spacing=2,
-                    ),
-                    ft.Container(expand=True),
-                    button("Logout", logout),
-                ],
-                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-            ),
-            ft.Divider(),
+        header = ft.Row(
+            [
+                ft.Column(
+                    [
+                        ft.Text("JejakKBM", size=28, weight=ft.FontWeight.BOLD),
+                        ft.Text(
+                            f"{name} • {role.replace('_', ' ').title()}",
+                            color=ft.Colors.GREY_700,
+                        ),
+                    ],
+                    spacing=2,
+                ),
+                ft.Container(expand=True),
+                button("Logout", logout),
+            ],
+            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            wrap=True,
         )
 
         if role == "admin":
-            dashboard = load_data("/dashboard/daily", {"report_date": str(date.today())})
+            dashboard = load_data(
+                "/dashboard/daily",
+                {"report_date": str(date.today())},
+                fallback={},
+            )
             section("Ringkasan hari ini", [
                 ft.Text(f"Tanggal: {dashboard.get('report_date', date.today())}"),
                 ft.Text(f"Total kelas: {dashboard.get('total_classes', 0)}"),
@@ -175,7 +249,7 @@ def main(page: ft.Page):
             new_username = field("Username")
             new_name = field("Nama lengkap")
             new_role = ft.Dropdown(
-                label="Role", width=320, value="admin",
+                label="Role", width=responsive_width(320), value="admin",
                 options=[
                     ft.DropdownOption(key="admin", text="Admin"),
                 ],
@@ -236,7 +310,7 @@ def main(page: ft.Page):
             account_records = list(users)
             account_list = ft.Column(spacing=4)
             account_to_edit = ft.Dropdown(
-                label="Pilih akun", width=520, options=[],
+                label="Pilih akun", width=responsive_width(320), options=[],
             )
             account_edit_name = field("Ubah nama lengkap", width=420)
             account_new_password = field("Password baru (minimal 8 karakter)", password=True)
@@ -385,7 +459,7 @@ def main(page: ft.Page):
             ])
             subject_name = field("Nama mata pelajaran")
             subject_edit_choice = ft.Dropdown(
-                label="Pilih mata pelajaran untuk diubah", width=520, options=[],
+                label="Pilih mata pelajaran untuk diubah", width=responsive_width(320), options=[],
             )
             subject_edit_name = field("Nama baru", width=420)
             subject_records = []
@@ -451,7 +525,7 @@ def main(page: ft.Page):
             refresh_subjects()
 
             matrix_class = ft.Dropdown(
-                label="Kelas rekap", width=320,
+                label="Kelas rekap", width=responsive_width(320),
                 options=[
                     ft.DropdownOption(key=str(c["id"]), text=c["name"])
                     for c in classes
@@ -460,16 +534,23 @@ def main(page: ft.Page):
             matrix_start = field("Tanggal mulai (YYYY-MM-DD)", str(date.today().replace(day=1)))
             matrix_end = field("Tanggal akhir (YYYY-MM-DD)", str(date.today()))
             matrix_result = ft.Column(scroll=ft.ScrollMode.AUTO, spacing=4)
+            # Reuse the service registered once in main().
+            matrix_export_picker = file_picker
+
+            def matrix_report_params():
+                if not matrix_class.value:
+                    raise RuntimeError("Pilih kelas terlebih dahulu.")
+                return {
+                    "class_id": int(matrix_class.value),
+                    "start_date": matrix_start.value.strip(),
+                    "end_date": matrix_end.value.strip(),
+                }
 
             def load_attendance_matrix(_=None):
                 try:
-                    if not matrix_class.value:
-                        raise RuntimeError("Pilih kelas terlebih dahulu.")
-                    result = api.get("/reports/class-attendance-matrix", {
-                        "class_id": int(matrix_class.value),
-                        "start_date": matrix_start.value.strip(),
-                        "end_date": matrix_end.value.strip(),
-                    })
+                    result = api.get(
+                        "/reports/class-attendance-matrix", matrix_report_params()
+                    )
                     matrix_result.controls.clear()
                     matrix_result.controls.append(
                         ft.Text(
@@ -494,21 +575,56 @@ def main(page: ft.Page):
                         )
                         rows.append(ft.DataRow(cells=cells))
                     matrix_result.controls.append(
-                        ft.DataTable(columns=headers, rows=rows, column_spacing=12)
+                        ft.Row(
+                            [ft.DataTable(columns=headers, rows=rows, column_spacing=12)],
+                            scroll=ft.ScrollMode.AUTO,
+                        )
                     )
                     page.update()
                 except Exception as error:
                     notify(str(error), True)
 
+            async def download_attendance_matrix(extension):
+                try:
+                    content = await asyncio.to_thread(
+                        api.download,
+                        f"/reports/class-attendance-matrix.{extension}",
+                        matrix_report_params(),
+                    )
+                    filename = (
+                        f"rekap_absensi_{matrix_class.value}_"
+                        f"{matrix_start.value.strip()}_{matrix_end.value.strip()}.{extension}"
+                    )
+                    saved_path = await matrix_export_picker.save_file(
+                        dialog_title="Simpan rekap absensi",
+                        file_name=filename,
+                        allowed_extensions=[extension],
+                        src_bytes=content,
+                    )
+                    if saved_path:
+                        notify(f"File berhasil disimpan: {saved_path}")
+                except Exception as error:
+                    notify(str(error), True)
+
+            async def export_matrix_xlsx(_):
+                await download_attendance_matrix("xlsx")
+
+            async def export_matrix_pdf(_):
+                await download_attendance_matrix("pdf")
+
             section("Rekap absensi per nomor absen", [
-                matrix_class, ft.Row([matrix_start, matrix_end]),
-                button("Tampilkan rekap", load_attendance_matrix, True),
+                matrix_class, ft.Row([matrix_start, matrix_end], wrap=True),
+                ft.Row([
+                    button("Tampilkan rekap", load_attendance_matrix, True),
+                    button("Ekspor Excel", export_matrix_xlsx),
+                    button("Ekspor PDF", export_matrix_pdf),
+                ], wrap=True),
                 matrix_result,
             ])
 
             report_class = ft.Dropdown(
                 label="Filter kelas (kosong = semua kelas)",
-                width=320,
+                width=responsive_width(320),
                 options=[
                     ft.DropdownOption(key=str(c["id"]), text=c["name"])
                     for c in classes
@@ -520,8 +636,8 @@ def main(page: ft.Page):
             )
             report_end = field("Tanggal akhir (YYYY-MM-DD)", str(date.today()))
             report_result = ft.Column(spacing=4)
-            export_picker = ft.FilePicker()
-            page.overlay.append(export_picker)
+            # Reuse the service registered once in main().
+            export_picker = file_picker
 
             def report_params():
                 params = {
@@ -573,7 +689,10 @@ def main(page: ft.Page):
                         for item in result["classes"]
                     ]
                     report_result.controls.append(
-                        ft.DataTable(columns=columns, rows=rows, column_spacing=14)
+                        ft.Row(
+                            [ft.DataTable(columns=columns, rows=rows, column_spacing=14)],
+                            scroll=ft.ScrollMode.AUTO,
+                        )
                     )
                     report_result.controls.append(
                         ft.Text(result["schedule_note"], size=12, color=ft.Colors.GREY_700)
@@ -584,7 +703,8 @@ def main(page: ft.Page):
 
             async def download_kbm_report(extension):
                 try:
-                    content = api.download(
+                    content = await asyncio.to_thread(
+                        api.download,
                         f"/reports/kbm-implementation.{extension}",
                         report_params(),
                     )
@@ -603,23 +723,32 @@ def main(page: ft.Page):
                 except Exception as error:
                     notify(str(error), True)
 
+            async def export_xlsx(_):
+                await download_kbm_report("xlsx")
+
+            async def export_pdf(_):
+                await download_kbm_report("pdf")
+
+            async def export_csv(_):
+                await download_kbm_report("csv")
+
             section("Rekap pelaksanaan KBM", [
-                report_class, ft.Row([report_start, report_end]),
+                report_class, ft.Row([report_start, report_end], wrap=True),
                 ft.Row([
                     button("Tampilkan rekap", load_kbm_report, True),
-                    button("Ekspor Excel", lambda _: download_kbm_report("xlsx")),
-                    button("Ekspor PDF", lambda _: download_kbm_report("pdf")),
-                    button("Ekspor CSV", lambda _: download_kbm_report("csv")),
+                    button("Ekspor Excel", export_xlsx),
+                    button("Ekspor PDF", export_pdf),
+                    button("Ekspor CSV", export_csv),
                 ], wrap=True),
                 report_result,
             ])
 
             schedule_class = ft.Dropdown(
-                label="Kelas jadwal", width=320,
+                label="Kelas jadwal", width=responsive_width(320),
                 options=[ft.DropdownOption(key=str(c["id"]), text=f"{c['name']} (ID {c['id']})") for c in classes],
             )
             schedule_day = ft.Dropdown(
-                label="Hari", width=200, value="Monday",
+                label="Hari", width=responsive_width(320), value="Monday",
                 options=[ft.DropdownOption(key=d, text=d) for d in ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]],
             )
             slot_order = field("Urutan slot", "1", width=150)
@@ -627,7 +756,7 @@ def main(page: ft.Page):
             slot_start = field("Mulai", "07:00", width=150)
             slot_end = field("Selesai", "07:45", width=150)
             slot_type = ft.Dropdown(
-                label="Jenis slot", width=320, value="LESSON",
+                label="Jenis slot", width=responsive_width(320), value="LESSON",
                 options=[
                     ft.DropdownOption(key="LESSON", text="Pelajaran"),
                     ft.DropdownOption(key="ASSEMBLY", text="Apel"),
@@ -679,57 +808,114 @@ def main(page: ft.Page):
                     ] or [ft.Text("Belum ada slot pada hari ini.")])
                 page.update()
 
-            schedule_class.on_change = refresh_schedule_preview
-            schedule_day.on_change = refresh_schedule_preview
-            refresh_schedule_preview()
-
             def create_slot(_):
+                if not schedule_class.value:
+                    notify("Pilih kelas sebelum membuat jadwal.", True)
+                    return
+
+                create_slot_button.disabled = True
+                page.update()
                 try:
                     selected_type = slot_type.value
                     jp_value = jp_number.value.strip()
+                    selected_day = schedule_day.value
+                    selected_order = int(slot_order.value)
+                    start_value = slot_start.value.strip()
+                    end_value = slot_end.value.strip()
+
                     if selected_type == "LESSON" and not jp_value:
                         raise RuntimeError("Slot pelajaran wajib memiliki nomor JP.")
-                    result = api.post(f"/classes/{int(schedule_class.value)}/schedule-slots", {
-                        "day_of_week": schedule_day.value,
-                        "slot_order": int(slot_order.value),
-                        "jp_number": int(jp_value) if selected_type == "LESSON" else None,
-                        "start_time": slot_start.value.strip(),
-                        "end_time": slot_end.value.strip(),
-                        "slot_type": selected_type,
-                    })
+                    selected_jp = int(jp_value) if selected_type == "LESSON" else None
+
+                    existing_slots = api.get(
+                        f"/classes/{int(schedule_class.value)}/schedule-slots",
+                        {"day": selected_day},
+                    )
+                    if any(item["slot_order"] == selected_order for item in existing_slots):
+                        raise RuntimeError(
+                            f"Urutan slot {selected_order} pada hari {selected_day} "
+                            "sudah digunakan. Periksa jadwal yang tampil sebelum mencoba lagi."
+                        )
+                    if selected_jp is not None and any(
+                        item["jp_number"] == selected_jp for item in existing_slots
+                    ):
+                        raise RuntimeError(
+                            f"JP {selected_jp} pada hari {selected_day} sudah ada. "
+                            "Nomor JP yang sama boleh digunakan pada hari lain."
+                        )
+                    if any(
+                        item["start_time"] < end_value
+                        and item["end_time"] > start_value
+                        for item in existing_slots
+                    ):
+                        raise RuntimeError(
+                            f"Waktu {start_value}-{end_value} bertabrakan dengan slot "
+                            f"lain pada hari {selected_day}."
+                        )
+
+                    result = api.post(
+                        f"/classes/{int(schedule_class.value)}/schedule-slots",
+                        {
+                            "day_of_week": selected_day,
+                            "slot_order": selected_order,
+                            "jp_number": selected_jp,
+                            "start_time": start_value,
+                            "end_time": end_value,
+                            "slot_type": selected_type,
+                        },
+                    )
                     notify(f"Slot jadwal dibuat. ID slot: {result['id']}")
+
+                    # Siapkan nomor berikutnya agar klik berikutnya tidak
+                    # mengirim ulang JP/urutan yang baru saja dibuat.
+                    updated_slots = [*existing_slots, result]
+                    suggestions = suggest_next_schedule_values(updated_slots)
+                    slot_order.value = str(suggestions["slot_order"])
+                    if selected_type == "LESSON":
+                        jp_number.value = str(suggestions["jp_number"])
+                    slot_start.value = suggestions["start_time"]
+                    slot_end.value = suggestions["end_time"]
+
                     refresh_slot_options()
                     refresh_schedule_preview()
                 except Exception as error:
                     notify(str(error), True)
+                finally:
+                    create_slot_button.disabled = False
+                    page.update()
 
+            create_slot_button = button("Buat slot jadwal", create_slot, True)
             section("Tambah slot jadwal", [
                 ft.Text(
-                    "Pelajaran memakai nomor JP dan durasi 45 menit. "
-                    "Slot khusus tidak perlu nomor JP dan boleh memiliki durasi berbeda."
+                    "Nomor JP dan urutan slot hanya unik dalam kelas dan hari yang sama. "
+                    "JP 1 boleh ada pada Monday dan Tuesday. Hindari membuat ulang slot "
+                    "yang sudah muncul pada preview. Slot LESSON berdurasi 45 menit."
                 ),
                 schedule_class, schedule_day, slot_type,
-                ft.Row([slot_order, jp_number]),
-                ft.Row([slot_start, slot_end]),
-                button("Buat slot jadwal", create_slot, True),
+                ft.Row([slot_order, jp_number], wrap=True),
+                ft.Row([slot_start, slot_end], wrap=True),
+                create_slot_button,
             ])
             section("Jadwal kelas yang dipilih", [
-                ft.Text("Daftar slot untuk kelas dan hari yang sedang dipilih."),
+                ft.Text(
+                    "Setelah login ulang, pilih kembali kelas dan hari untuk melihat jadwal. "
+                    "Pilihan filter kembali ke awal, tetapi data jadwal tetap tersimpan di database."
+                ),
                 schedule_preview,
             ])
 
             subjects = load_data("/subjects")
             teachers = [u for u in users if u["role"] == "teacher"]
-            slot_to_assign = ft.Dropdown(label="Slot jadwal", width=520, options=[])
+            slot_to_assign = ft.Dropdown(label="Slot jadwal", width=responsive_width(320), options=[])
             subject_to_assign = ft.Dropdown(
-                label="Mata pelajaran", width=320,
+                label="Mata pelajaran", width=responsive_width(320),
                 options=[
                     ft.DropdownOption(key=str(s["id"]), text=s["name"])
                     for s in subjects
                 ],
             )
             teacher_to_assign = ft.Dropdown(
-                label="Guru pengajar", width=320,
+                label="Guru pengajar", width=responsive_width(320),
                 options=[
                     ft.DropdownOption(key=str(t["id"]), text=t["full_name"])
                     for t in teachers
@@ -760,12 +946,31 @@ def main(page: ft.Page):
                 page.update()
 
             def refresh_schedule_controls(_=None):
+                if schedule_class.value:
+                    try:
+                        slots = api.get(
+                            f"/classes/{int(schedule_class.value)}/schedule-slots",
+                            {"day": schedule_day.value},
+                        )
+                        suggestions = suggest_next_schedule_values(slots)
+                        slot_order.value = str(suggestions["slot_order"])
+                        if slot_type.value == "LESSON":
+                            jp_number.value = str(suggestions["jp_number"])
+                        slot_start.value = suggestions["start_time"]
+                        slot_end.value = suggestions["end_time"]
+                    except Exception as error:
+                        notify(str(error), True)
+                        schedule_preview.controls = [
+                            ft.Text("Gagal memuat jadwal. Periksa koneksi lalu coba lagi.")
+                        ]
+                        page.update()
+                        return
                 refresh_schedule_preview()
                 refresh_slot_options()
 
             schedule_class.on_change = refresh_schedule_controls
             schedule_day.on_change = refresh_schedule_controls
-            refresh_slot_options()
+            refresh_schedule_controls()
 
             def assign_subject(_):
                 try:
@@ -801,24 +1006,58 @@ def main(page: ft.Page):
             teachers = [u for u in users if u["role"] == "teacher"]
             duty_date = field("Tanggal piket", str(date.today()))
             teacher_id = ft.Dropdown(
-                label="Guru piket", width=320,
+                label="Guru piket", width=responsive_width(320),
                 options=[ft.DropdownOption(key=str(t["id"]), text=f"{t['full_name']} (ID {t['id']})") for t in teachers],
             )
 
+            duty_roster_list = ft.Column(spacing=4)
+
+            def refresh_duty_rosters(_=None):
+                try:
+                    if not duty_date.value.strip():
+                        raise RuntimeError("Tanggal piket wajib diisi.")
+                    rosters = api.get(
+                        "/duty-rosters", {"duty_date": duty_date.value.strip()}
+                    )
+                    duty_roster_list.controls = [
+                        ft.Text(
+                            f"{item['duty_date']} • {item['teacher_name']} "
+                            f"({item['username']})"
+                        )
+                        for item in rosters
+                    ] or [ft.Text("Belum ada guru piket pada tanggal ini.")]
+                    page.update()
+                except Exception as error:
+                    duty_roster_list.controls = [
+                        ft.Text(f"Gagal memuat jadwal piket: {error}")
+                    ]
+                    notify(str(error), True)
+                    page.update()
+
             def assign_duty(_):
                 try:
+                    if not duty_date.value.strip():
+                        raise RuntimeError("Tanggal piket wajib diisi.")
+                    if not teacher_id.value:
+                        raise RuntimeError("Pilih guru yang akan ditugaskan.")
                     api.post("/duty-rosters", {
                         "duty_date": duty_date.value.strip(),
                         "teacher_user_id": int(teacher_id.value),
                         "assigned_by_user_id": user["id"],
                     })
                     notify("Jadwal guru piket berhasil disimpan.")
+                    refresh_duty_rosters()
                 except Exception as error:
                     notify(str(error), True)
 
+            duty_date.on_change = refresh_duty_rosters
             section("Penugasan guru piket", [
-                duty_date, teacher_id, button("Simpan jadwal piket", assign_duty),
+                duty_date, teacher_id,
+                button("Simpan jadwal piket", assign_duty),
+                button("Muat ulang jadwal piket", refresh_duty_rosters),
+                duty_roster_list,
             ])
+            refresh_duty_rosters()
 
         elif role == "class_officer":
             classes = load_data("/classes")
@@ -829,7 +1068,7 @@ def main(page: ft.Page):
             ]
             journal_date = field("Tanggal jurnal", str(date.today()))
             class_choice = ft.Dropdown(
-                label="Kelas yang ditugaskan", width=360, options=[],
+                label="Kelas yang ditugaskan", width=responsive_width(320), options=[],
             )
 
             def refresh_officer_classes(_=None):
@@ -867,6 +1106,10 @@ def main(page: ft.Page):
 
             def create_journal(_):
                 try:
+                    if not class_choice.value:
+                        raise RuntimeError("Pilih kelas yang ditugaskan terlebih dahulu.")
+                    if not journal_date.value.strip():
+                        raise RuntimeError("Tanggal jurnal wajib diisi.")
                     result = api.post("/journals", {
                         "class_id": int(class_choice.value),
                         "journal_date": journal_date.value.strip(),
@@ -978,10 +1221,25 @@ def main(page: ft.Page):
                 quick_attendance_rows.clear()
                 quick_attendance_area.controls.clear()
 
-                roster = api.get(f"/classes/{slot['class_id']}/roster")
-                existing = api.get(
-                    f"/journal-sessions/{session_id}/class-attendance"
-                )
+                try:
+                    roster = api.get(f"/classes/{slot['class_id']}/roster")
+                    existing = api.get(
+                        f"/journal-sessions/{session_id}/class-attendance"
+                    )
+                except Exception as error:
+                    quick_attendance_area.controls.append(
+                        ft.Text(
+                            f"Gagal memuat data absensi: {error}. "
+                            "Sesi sudah dibuat; gunakan tombol muat ulang absensi."
+                        )
+                    )
+                    quick_attendance_area.controls.append(
+                        button("Muat ulang absensi", refresh_quick_attendance)
+                    )
+                    notify(str(error), True)
+                    page.update()
+                    return
+
                 recorded = {
                     item["attendance_number"] for item in existing
                     if item["slot_id"] == slot["slot_id"]
@@ -1001,16 +1259,16 @@ def main(page: ft.Page):
                     if number in recorded:
                         continue
                     status_choice = ft.Dropdown(
-                        width=150,
+                        width=responsive_width(320),
                         value="PRESENT",
                         options=quick_attendance_status_options,
                     )
                     quick_attendance_rows.append((number, status_choice))
                     quick_attendance_area.controls.append(
                         ft.Row([
-                            ft.Text(f"No. Absen {number}", width=300),
+                            ft.Text(f"No. Absen {number}"),
                             status_choice,
-                        ])
+                        ], wrap=True)
                     )
 
                 if not quick_attendance_rows:
@@ -1022,6 +1280,14 @@ def main(page: ft.Page):
                         button("Simpan absensi kelas", save_quick_attendance, True)
                     )
                 page.update()
+
+            def refresh_quick_attendance(_=None):
+                session_id = quick_attendance_state["session_id"]
+                slot = quick_attendance_state["slot"]
+                if not session_id or not slot:
+                    notify("Belum ada sesi yang dapat dimuat ulang.", True)
+                    return
+                load_quick_attendance(session_id, slot)
 
             def save_quick_attendance(_):
                 try:
@@ -1054,52 +1320,83 @@ def main(page: ft.Page):
                 except Exception as error:
                     notify(str(error), True)
 
+            schedule_refresh_status = ft.Text(
+                "Pembaruan otomatis aktif setiap 30 detik.",
+                size=12,
+                color=ft.Colors.GREY_700,
+            )
+
+            def display_teacher_schedule(result):
+                current_schedule_area.controls.clear()
+                current = result.get("current_slot")
+                current_slot_data["slot"] = current
+                if current:
+                    current_schedule_area.controls.append(
+                        ft.Text(
+                            f"SEDANG BERLANGSUNG • JP {current['jp_number']} • "
+                            f"{current['class_name']} • {current['subject_name'] or 'Mapel belum diatur'}",
+                            weight=ft.FontWeight.BOLD,
+                        )
+                    )
+                    current_schedule_area.controls.append(
+                        ft.Text(
+                            f"{current['start_time']}-{current['end_time']} • "
+                            f"Jurnal: {current['journal_status']}"
+                        )
+                    )
+                else:
+                    current_schedule_area.controls.append(
+                        ft.Text("Tidak ada JP yang sedang berlangsung pada jadwal Anda.")
+                    )
+                current_schedule_area.controls.append(
+                    ft.Text(
+                        f"Waktu server: {result['current_date']} "
+                        f"{result['current_time']} WIB"
+                    )
+                )
+                for item in result.get("today_slots", []):
+                    state_label = {
+                        "CURRENT": "SEDANG BERLANGSUNG",
+                        "UPCOMING": "SELANJUTNYA",
+                        "FINISHED": "SELESAI",
+                    }.get(item["state"], item["state"])
+                    current_schedule_area.controls.append(
+                        ft.Text(
+                            f"{state_label} • {item['start_time']}-{item['end_time']} • "
+                            f"JP {item['jp_number'] or '-'} • {item['class_name']} • "
+                            f"{item['subject_name'] or 'Mapel belum diatur'}"
+                        )
+                    )
+                schedule_refresh_status.value = (
+                    "Pembaruan otomatis aktif setiap 30 detik."
+                )
+                page.update()
+
             def refresh_teacher_current_schedule(_=None):
                 try:
                     result = api.get("/teachers/me/current-schedule")
-                    current_schedule_area.controls.clear()
-                    current = result.get("current_slot")
-                    current_slot_data["slot"] = current
-                    if current:
-                        current_schedule_area.controls.append(
-                            ft.Text(
-                                f"SEDANG BERLANGSUNG • JP {current['jp_number']} • "
-                                f"{current['class_name']} • {current['subject_name'] or 'Mapel belum diatur'}",
-                                weight=ft.FontWeight.BOLD,
-                            )
-                        )
-                        current_schedule_area.controls.append(
-                            ft.Text(
-                                f"{current['start_time']}-{current['end_time']} • "
-                                f"Jurnal: {current['journal_status']}"
-                            )
-                        )
-                    else:
-                        current_schedule_area.controls.append(
-                            ft.Text("Tidak ada JP yang sedang berlangsung pada jadwal Anda.")
-                        )
-                    current_schedule_area.controls.append(
-                        ft.Text(
-                            f"Waktu server: {result['current_date']} "
-                            f"{result['current_time']} WIB"
-                        )
-                    )
-                    for item in result.get("today_slots", []):
-                        state_label = {
-                            "CURRENT": "SEDANG BERLANGSUNG",
-                            "UPCOMING": "SELANJUTNYA",
-                            "FINISHED": "SELESAI",
-                        }.get(item["state"], item["state"])
-                        current_schedule_area.controls.append(
-                            ft.Text(
-                                f"{state_label} • {item['start_time']}-{item['end_time']} • "
-                                f"JP {item['jp_number'] or '-'} • {item['class_name']} • "
-                                f"{item['subject_name'] or 'Mapel belum diatur'}"
-                            )
-                        )
-                    page.update()
+                    display_teacher_schedule(result)
                 except Exception as error:
                     notify(str(error), True)
+
+            async def refresh_teacher_schedule_periodically():
+                while api.token:
+                    await asyncio.sleep(30)
+                    if not api.token:
+                        break
+                    try:
+                        result = await asyncio.to_thread(
+                            api.get, "/teachers/me/current-schedule"
+                        )
+                        display_teacher_schedule(result)
+                    except Exception:
+                        schedule_refresh_status.value = (
+                            "Pembaruan otomatis gagal. Coba tekan tombol perbarui."
+                        )
+                        try:
+                            page.update()
+                        except Exception:
+                            break
 
             def start_current_lesson(_):
                 try:
@@ -1130,16 +1427,18 @@ def main(page: ft.Page):
             section("Jadwal mengajar hari ini", [
                 ft.Text("Jadwal dibaca otomatis berdasarkan waktu WIB dan penugasan guru."),
                 button("Perbarui jadwal sekarang", refresh_teacher_current_schedule, True),
+                schedule_refresh_status,
                 current_schedule_area,
                 ft.Text("Mulai sesi dari JP yang sedang berlangsung. Kelas dan mapel diambil otomatis dari jadwal."),
                 quick_material,
-                ft.Row([quick_start, quick_end]),
+                ft.Row([quick_start, quick_end], wrap=True),
                 button("Mulai / simpan sesi JP aktif", start_current_lesson, True),
                 ft.Divider(),
                 ft.Text("Langkah berikutnya: absensi kelas", weight=ft.FontWeight.BOLD),
                 quick_attendance_area,
             ])
             refresh_teacher_current_schedule()
+            page.run_task(refresh_teacher_schedule_periodically)
 
             duty_rosters = load_data("/duty-rosters", {"duty_date": str(date.today())})
             is_duty_teacher = any(
@@ -1261,7 +1560,7 @@ def main(page: ft.Page):
                 for item in journals if item["status"] == "DRAFT"
             ]
             journal_choice = ft.Dropdown(
-                label="Jurnal kelas", width=560, options=journal_options,
+                label="Jurnal kelas", width=responsive_width(320), options=journal_options,
             )
             material = field("Materi pembelajaran", multiline=True, width=600)
             start_time = field("Jam mulai aktual", "07:00")
@@ -1281,6 +1580,7 @@ def main(page: ft.Page):
                 schedule = load_data(
                     f"/classes/{selected_journal['class_id']}/daily-schedule",
                     {"on_date": selected_journal["journal_date"]},
+                    fallback={},
                 )
                 for slot in schedule.get("slots", []):
                     if slot["slot_type"] != "LESSON" or slot["jp_number"] is None:
@@ -1329,15 +1629,15 @@ def main(page: ft.Page):
                 ft.Text("Pilih jurnal, muat jadwal, lalu centang satu atau beberapa JP berurutan."),
                 journal_choice, button("Muat jadwal JP", load_journal_slots),
                 schedule_info, material,
-                ft.Row([start_time, end_time]),
+                ft.Row([start_time, end_time], wrap=True),
                 button("Simpan sesi", create_session, True),
             ])
 
             session_choice = ft.Dropdown(
-                label="Sesi pembelajaran", width=560, options=[],
+                label="Sesi pembelajaran", width=responsive_width(320), options=[],
             )
             attendance_slot = ft.Dropdown(
-                label="JP untuk absensi", width=320, options=[],
+                label="JP untuk absensi", width=responsive_width(320), options=[],
             )
             attendance_form = ft.Column(spacing=6)
             attendance_rows = []
@@ -1359,9 +1659,17 @@ def main(page: ft.Page):
                 if not journal_choice.value:
                     page.update()
                     return
-                loaded_sessions.extend(
-                    api.get(f"/journals/{int(journal_choice.value)}/sessions")
-                )
+                try:
+                    loaded_sessions.extend(
+                        api.get(f"/journals/{int(journal_choice.value)}/sessions")
+                    )
+                except Exception as error:
+                    attendance_form.controls.append(
+                        ft.Text(f"Gagal memuat sesi: {error}")
+                    )
+                    notify(str(error), True)
+                    page.update()
+                    return
                 session_choice.options = [
                     ft.DropdownOption(
                         key=str(item["id"]),
@@ -1403,12 +1711,25 @@ def main(page: ft.Page):
                 selected_journal = next(
                     item for item in journals if item["id"] == int(journal_choice.value)
                 )
-                roster = load_data(
-                    f"/classes/{selected_journal['class_id']}/roster"
-                )
-                existing_records = load_data(
-                    f"/journal-sessions/{selected['id']}/class-attendance"
-                )
+                try:
+                    roster = api.get(
+                        f"/classes/{selected_journal['class_id']}/roster"
+                    )
+                    existing_records = api.get(
+                        f"/journal-sessions/{selected['id']}/class-attendance"
+                    )
+                except Exception as error:
+                    attendance_rows.clear()
+                    attendance_form.controls = [
+                        ft.Text(
+                            f"Gagal memuat roster atau absensi: {error}. "
+                            "Tekan Muat / perbarui daftar sesi untuk mencoba lagi."
+                        )
+                    ]
+                    notify(str(error), True)
+                    page.update()
+                    return
+
                 recorded_numbers = {
                     item["attendance_number"] for item in existing_records
                     if item["slot_id"] == int(attendance_slot.value)
@@ -1426,15 +1747,15 @@ def main(page: ft.Page):
                     if not roster_item["is_active"] or number in recorded_numbers:
                         continue
                     status_choice = ft.Dropdown(
-                        width=150, value="PRESENT",
+                        width=responsive_width(320), value="PRESENT",
                         options=attendance_status_options,
                     )
                     attendance_rows.append((number, status_choice))
                     attendance_form.controls.append(
                         ft.Row([
-                            ft.Text(f"No. Absen {number}", width=300),
+                            ft.Text(f"No. Absen {number}"),
                             status_choice,
-                        ])
+                        ], wrap=True)
                     )
                 if not attendance_rows:
                     attendance_form.controls.append(
@@ -1482,10 +1803,83 @@ def main(page: ft.Page):
                 ft.Text("Role akun ini belum didukung oleh tampilan JejakKBM.")
             ])
 
+        if sections:
+            content_area = ft.Column(
+                controls=[sections[0][1]],
+                spacing=16,
+                scroll=ft.ScrollMode.AUTO,
+                expand=True,
+            )
+            navigation_buttons = []
+
+            def select_section(index):
+                content_area.controls = [sections[index][1]]
+                for button_index, nav_button in enumerate(navigation_buttons):
+                    nav_button.style = ft.ButtonStyle(
+                        bgcolor=(
+                            ft.Colors.BLUE_700
+                            if button_index == index
+                            else ft.Colors.GREY_100
+                        ),
+                        color=(
+                            ft.Colors.WHITE
+                            if button_index == index
+                            else ft.Colors.GREY_800
+                        ),
+                    )
+                if page.width and page.width < 720:
+                    section_selector.value = str(index)
+                page.update()
+
+            for index, (title, _) in enumerate(sections):
+                nav_button = ft.Button(
+                    title,
+                    width=210,
+                    on_click=lambda _, selected=index: select_section(selected),
+                    style=ft.ButtonStyle(
+                        bgcolor=(
+                            ft.Colors.BLUE_700
+                            if index == 0
+                            else ft.Colors.GREY_100
+                        ),
+                        color=(
+                            ft.Colors.WHITE
+                            if index == 0
+                            else ft.Colors.GREY_800
+                        ),
+                    ),
+                )
+                navigation_buttons.append(nav_button)
+
+            page.add(header, ft.Divider(color=ft.Colors.GREY_200))
+
+            if page.width and page.width < 720:
+                section_selector = ft.Dropdown(
+                    label="Pilih halaman",
+                    value="0",
+                    width=responsive_width(320),
+                    options=[
+                        ft.DropdownOption(key=str(i), text=title)
+                        for i, (title, _) in enumerate(sections)
+                    ],
+                    on_change=lambda event: select_section(int(event.control.value)),
+                )
+                page.add(section_selector, content_area)
+            else:
+                navigation = ft.Row(
+                    controls=navigation_buttons,
+                    spacing=8,
+                    wrap=True,
+                    scroll=ft.ScrollMode.AUTO,
+                )
+                page.add(navigation, content_area)
+
         page.update()
 
     show_login()
 
 
 if __name__ == "__main__":
-    ft.run(main, name="JejakKBM", host="0.0.0.0", port=8550, view=ft.AppView.WEB_BROWSER)
+    # Untuk penggunaan lokal, bind dan buka browser melalui loopback.
+    # Akses LAN/Android akan dikonfigurasi terpisah pada track deployment.
+    ft.run(main, name="JejakKBM", host="127.0.0.1", port=8550, view=ft.AppView.WEB_BROWSER)

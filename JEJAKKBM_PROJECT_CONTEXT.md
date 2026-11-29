@@ -1119,3 +1119,154 @@ diuji.
 - The older manual journal/session/attendance flow remains available for grouped consecutive JP sessions and fallback use.
 - Verification after this GUI change: Python compileall passed, Flet import passed, backend tests 126 passed with 1 dependency deprecation warning, and `git diff --check` passed.
 - GUI still requires manual browser interaction. In particular, verify the complete teacher flow with a real test class/teacher and confirm that the attendance records appear in the class dashboard/matrix.
+
+
+## Update 2026-11-26 — Refresh Otomatis Jadwal Guru
+
+- Jadwal mengajar pada dashboard guru sekarang diperbarui otomatis setiap 30 detik melalui `page.run_task` Flet.
+- Request API untuk refresh otomatis dijalankan menggunakan `asyncio.to_thread` agar request HTTP sinkron tidak menahan event loop UI.
+- Tombol `Perbarui jadwal sekarang` tetap tersedia untuk refresh manual.
+- Jika refresh otomatis gagal, UI menampilkan status bahwa pembaruan gagal tanpa memunculkan snackbar berulang setiap interval. Pengguna masih dapat mencoba refresh manual.
+- Task refresh berhenti ketika token login dikosongkan saat logout.
+- Perubahan hanya menyentuh frontend dan dokumentasi; tidak ada perubahan skema database atau endpoint backend.
+- Verifikasi: compileall berhasil, import Flet 0.86.5 berhasil, seluruh 135 test lulus, dan `git diff --check` berhasil.
+- Uji manual yang masih diperlukan: login sebagai guru, biarkan dashboard terbuka melewati pergantian JP, pastikan label CURRENT/UPCOMING/FINISHED berubah tanpa menekan tombol, lalu logout dan pastikan tidak ada pembaruan lanjutan.
+
+## 2026-11-29 — Perbaikan startup Flet dan FilePicker
+
+- Penyebab URL browser tidak konsisten: `ft.run()` sebelumnya memakai `host="0.0.0.0"`. Untuk mode pengujian lokal, host diubah menjadi `127.0.0.1`; `0.0.0.0` bukan alamat tujuan browser. Akses LAN/Android perlu konfigurasi host terpisah pada track deployment.
+- Penyebab `Unknown control: FilePicker`: pada Flet 0.86.5, `FilePicker` adalah `Service` dan harus didaftarkan pada `page.services`, bukan `page.overlay`. Frontend sekarang membuat satu instance di `main()` dan menggunakan ulang untuk ekspor matriks absensi serta laporan KBM.
+- Perintah PowerShell README distandardisasi untuk memakai `& ".\.venv\Scripts\python.exe"` secara langsung; aktivasi `Activate.ps1` tidak diperlukan.
+- Ditambahkan `backend/tests/test_frontend_startup.py` untuk memastikan startup UI membangun layar login dan FilePicker terdaftar sebagai service, bukan control.
+- Verifikasi: compileall berhasil; frontend HTTP smoke test `GET /JejakKBM` menghasilkan HTTP 200; test suite 137 passed, 1 dependency deprecation warning; `git diff --check` lulus.
+- Status manual: browser/GUI dan alur simpan file melalui FilePicker tetap perlu diverifikasi langsung oleh pengguna. Smoke test HTTP tidak membuktikan seluruh interaksi browser.
+
+
+## Catatan sesi — investigasi jadwal dan lokasi database (29 November 2026)
+
+- Investigasi log pembuatan jadwal menemukan respons HTTP 409 berasal dari validasi konflik jadwal: overlap waktu pada kelas/hari yang sama, atau duplikasi `slot_order`/`jp_number` pada kelas/hari yang sama. Nomor JP yang sama pada hari berbeda memang diperbolehkan.
+- Form jadwal frontend sebelumnya selalu memulai `slot_order=1` dan `jp_number=1`; ketika slot pertama untuk hari tersebut sudah dibuat, submit berikutnya dengan nilai sama akan ditolak 409. API client sudah menampilkan detail error backend.
+- Database aktif ditemukan pada root proyek: `JejakKBM/jejak_kbm.db`. Kelas `MVP` ID 7 memiliki JP1 Monday (slot 6), Tuesday (slot 7), Wednesday (slot 8), dan Saturday (slot 9). Data Monday tidak hilang. Log yang diserahkan menunjukkan GET untuk Wednesday dan Saturday, bukan Monday.
+- Pencarian rekursif menemukan satu file `jejak_kbm.db` di proyek pada saat pemeriksaan.
+- `backend/app/database.py` diperbaiki agar path database ditentukan dari lokasi source code dan selalu menunjuk ke root proyek, tidak bergantung pada current working directory terminal. Ini mencegah database kedua tercipta jika backend dijalankan dari folder berbeda.
+- README menjelaskan lokasi file database dan cara melihatnya menggunakan DB Browser for SQLite.
+- Tes baru memastikan database path konsisten. Verifikasi terakhir: compileall lulus, pytest 140 passed dengan 1 deprecation warning, dan git diff --check lulus.
+- Tidak ada data jadwal atau record database yang diubah selama investigasi/perbaikan ini. Tidak ada commit/push.
+
+
+## Catatan sesi — mode pengembangan otomatis dan Track A1.4 (29 November 2026)
+
+- Aturan kerja diperbarui: ketika user mengetik `lanjut`, lanjut ke langkah berikutnya tanpa meminta konfirmasi checklist manual. Gunakan Remote Desktop Commander untuk pemeriksaan source, menjalankan server/test, API integration test, dan database bila memungkinkan. Jangan mengklaim GUI/Android manual test jika tidak benar-benar dilakukan.
+- Pemeriksaan menemukan pengujian review/piket sudah ada untuk beberapa bagian, tetapi belum ada satu tes end-to-end yang menggabungkan alur absensi roster anonim terbaru, submit, duty inbox, approve, riwayat, dan notifikasi.
+- Ditambahkan `test_end_to_end_anonymous_attendance_submit_and_duty_approval` ke `backend/tests/test_api.py`. Test mencakup sesi dua JP berurutan, roster anonim tiga nomor, enam catatan absensi untuk dua JP, completeness per JP, penugasan guru piket, submit, inbox, approve, notifikasi, dan riwayat review.
+- Tes awal menemukan bahwa endpoint attendance completeness mengembalikan list `AttendanceCompletenessResponse` per JP, bukan object dengan `is_complete`. Assertion test disesuaikan dengan kontrak API yang benar; production code tidak diubah.
+- Ditingkatkan helper frontend `suggest_next_schedule_values(slots)`: menghitung urutan slot, JP, dan waktu berikutnya. Form jadwal sekarang memperbarui saran saat kelas/hari berubah dan setelah slot berhasil dibuat; validasi bentrok sebelum POST tetap aktif. Ini mengurangi 409 akibat default nilai yang berulang.
+- Ditambahkan dua tes untuk helper saran jadwal (hari kosong dan slot pelajaran + istirahat + pelajaran).
+- Verifikasi terakhir: compileall lulus; targeted tests 3 passed; full pytest 142 passed dengan satu deprecation warning Starlette/AnyIO; git diff --check lulus.
+- Tidak ada commit/push. Database produksi/lokal tidak dimutasi oleh tes karena API tests menggunakan SQLite in-memory.
+
+
+## Catatan sesi — Track B1 audit frontend operasional (29 November 2026)
+
+- Membaca ulang `frontend/app.py` (Flet), `frontend/api.py`, dan bagian autentikasi serta review backend.
+- Temuan: helper frontend `load_data` selalu mengembalikan list kosong saat request gagal. Dua pemanggil menggunakan hasil sebagai dictionary (`/dashboard/daily` dan `/classes/{id}/daily-schedule`), sehingga error jaringan/backend dapat memicu error lanjutan `.get()` pada list. Helper kini menerima parameter `fallback`; dua endpoint object menggunakan `fallback={}`.
+- Temuan: form petugas kelas dapat mencoba `int(None)` saat belum ada kelas yang dipilih. Ditambahkan validasi pilihan kelas dan tanggal sebelum POST.
+- Temuan: tombol muat sesi pada alur input absensi memanggil API tanpa menangani error di callback. Kini error ditampilkan di form dan snackbar, UI tidak berhenti dengan exception tak tertangani.
+- Temuan: perubahan kelas/hari pada pengaturan jadwal melakukan GET tanpa try/except. Kini kegagalan koneksi ditangani, menampilkan pesan gagal memuat jadwal, dan tidak melanjutkan proses saran slot dengan data palsu.
+- Audit alur guru: quick-start, absensi anonim, refresh jadwal 30 detik, antrean piket, detail jurnal, dan aksi review sudah terhubung ke endpoint backend yang sesuai secara statis. Belum dilakukan interaksi browser/Android live.
+- Verifikasi: compileall lulus; full pytest 142 passed, 1 deprecation warning; frontend import lulus; Flet terpasang versi 0.86.5; FilePicker class tersedia; git diff --check lulus.
+- Satu percobaan perintah pemeriksaan versi awal gagal karena membaca atribut `ft.version.version` yang tidak tersedia; diganti `importlib.metadata.version('flet')` dan pemeriksaan frontend berhasil. Ini bukan kegagalan aplikasi.
+- Tidak ada commit/push. File database aktif tidak dimodifikasi.
+
+
+## Catatan sesi — Track B2 frontend integration (29 November 2026)
+
+- Memeriksa kembali seluruh area frontend class officer, teacher, admin duty assignment, dan kontrak route terkait.
+- Temuan penting: quick-start teacher membuat sesi lebih dahulu, lalu memuat roster dan catatan absensi. Jika GET roster gagal, sesi sudah tercipta tetapi sebelumnya tidak ada kontrol pemulihan yang jelas. Kini error ditampilkan, state sesi tetap disimpan, dan tombol `Muat ulang absensi` memungkinkan pemuatan ulang tanpa membuat sesi duplikat.
+- Temuan penting: manual attendance form menggunakan `load_data` untuk roster dan catatan absensi. Helper tersebut mengubah error API menjadi list kosong, sehingga kegagalan jaringan berisiko tampak seperti roster kosong/semua absensi sudah selesai. Kini pemuatan roster dan catatan absensi menggunakan try/except eksplisit; bila gagal, UI menunjukkan pesan gagal dan instruksi mencoba ulang.
+- Penugasan guru piket admin kini memvalidasi tanggal dan pilihan guru sebelum request. Daftar penugasan untuk tanggal terpilih ditampilkan, dapat dimuat ulang, dan otomatis diperbarui setelah penugasan berhasil.
+- Ditambahkan UI integration tests memakai FakeApi dan FakePage:
+  - class officer login, memuat kelas yang ditugaskan, dan membuat jurnal dengan class_id/officer_user_id yang tepat;
+  - teacher login, quick-start membuat sesi, kegagalan GET roster ditampilkan, retry berhasil, dan absensi dikirim dengan slot_id/attendance number/status yang benar.
+- Targeted frontend tests: 6 passed. Full test suite: 144 passed, 1 deprecation warning. Compileall, frontend import (Flet 0.86.5), FilePicker availability, dan git diff --check lulus.
+- Test ini mensimulasikan callback Flet dan HTTP client, bukan interaksi browser/WebView native. Belum ada klaim uji manual visual.
+- Tidak ada commit/push dan database aktif tidak disentuh.
+
+
+## Catatan sesi — Track C1 audit autentikasi dan otorisasi (29 November 2026)
+
+- Membaca ulang source aktual: `backend/app/auth.py`, `backend/app/models.py`, `backend/app/schemas.py`, route di `backend/app/main.py`, serta tes API.
+- Autentikasi saat ini menggunakan PBKDF2-HMAC-SHA256 (310.000 iterasi) untuk password, token bertanda tangan HMAC-SHA256, masa berlaku 8 jam, serta `token_version` untuk invalidasi token.
+- Pemeriksaan route menunjukkan admin-only untuk pengelolaan akun/kelas/jadwal/subjek/siswa/guru, duty roster, laporan, dan audit log. Teacher-only untuk jadwal dan quick-start guru serta inbox review. Endpoint jurnal/sesi/absensi menggunakan pemeriksaan kepemilikan dan assignment. Notifikasi membatasi akses ke pemilik akun.
+- Review jurnal memvalidasi identitas token, role teacher, status aktif, dan penugasan piket sesuai tanggal jurnal. Pembuatan sesi memvalidasi guru yang login, assignment guru pada setiap slot, kelas/hari jurnal, mata pelajaran, dan urutan JP.
+- Baseline sebelum tes baru: 144 passed, 1 deprecation warning.
+- Menambahkan `test_deactivating_user_invalidates_existing_bearer_token`: login admin dengan token nyata, buat akun guru, set password, login guru, nonaktifkan akun melalui admin, lalu pastikan token lama ditolak (401) dan login berikutnya ditolak (401).
+- Targeted test baru: 1 passed. Full suite: 145 passed, 1 deprecation warning. Compileall backend/frontend lulus dan `git diff --check` lulus.
+- Tidak ditemukan bug otorisasi yang cukup terbukti untuk mengubah kode produksi pada sesi ini. Audit lanjutan masih perlu menguji IDOR lintas kelas dan seluruh endpoint mutasi, terutama jalur lama absensi siswa bernama versus jalur roster anonim.
+- Tidak ada commit/push. Tes menggunakan database SQLite in-memory; database aktif tidak dimodifikasi.
+
+
+## Catatan sesi — Track C2 IDOR jadwal harian (29 November 2026)
+
+- Audit route menemukan `GET /classes/{class_id}/daily-schedule` hanya mewajibkan token valid, tetapi tidak memeriksa apakah pengguna terkait dengan kelas/tanggal yang diminta. Respons memuat jadwal, status jurnal, nama guru terjadwal, dan nama guru aktual.
+- Memperbaiki endpoint agar memeriksa akses berdasarkan tanggal: admin diizinkan; petugas kelas harus memiliki periode penugasan aktif pada tanggal itu; guru harus mengajar kelas pada hari tersebut atau bertugas piket pada tanggal itu. Jika jurnal sudah ada, helper akses jurnal juga memverifikasi hubungan pengguna dengan jurnal.
+- Menambahkan tes yang membuktikan guru yang tidak ditugaskan menerima 403, sedangkan guru pengajar sesi terkait menerima 200.
+- Targeted tests: 2 passed. Full suite: 146 passed, 1 deprecation warning. Compileall backend/frontend dan `git diff --check` lulus.
+- Audit statis lanjutan mengidentifikasi beberapa endpoint metadata jadwal/petugas yang masih dapat dibaca oleh semua akun terautentikasi (misalnya daftar slot dan petugas saat ini). Data tersebut perlu ditinjau dari sisi kebutuhan produk sebelum memperketatnya, karena frontend petugas kelas saat ini melakukan enumerasi kelas melalui endpoint petugas saat ini.
+- Belum ada interaksi browser/Android live. Database aktif tidak dimodifikasi. Tidak ada commit/push.
+
+
+## Catatan sesi — Track C3 pengujian IDOR dan batas mutasi (29 November 2026)
+
+- Membaca ulang route aktual pada `backend/app/main.py`, model, dan fixture/tes `backend/tests/test_api.py` sebelum perubahan.
+- Audit source menunjukkan batas yang diuji sudah diterapkan: pembuatan sesi memerlukan token guru yang sama dengan guru pengajar dan assignment pada seluruh slot; perubahan sesi/absensi membatasi guru pengajar sesi; review memerlukan guru aktif yang ditugaskan piket pada tanggal jurnal; notifikasi dibatasi ke penerima berdasarkan identitas token dan kepemilikan record.
+- Menambahkan empat regression tests:
+  - petugas kelas tidak dapat mengirim jurnal kelas lain dengan mengganti journal ID;
+  - guru lain tidak dapat mengubah sesi atau absensi milik guru pengajar;
+  - guru yang tidak mendapat tugas piket tidak dapat memeriksa jurnal yang sudah dikirim;
+  - pengguna tidak dapat membaca atau menandai notifikasi milik akun lain.
+- Pada iterasi awal, tiga tes gagal bukan karena endpoint menerima akses, melainkan karena assertion lanjutan mencoba membaca kembali resource menggunakan identitas pengguna yang memang tidak berhak. Assertion tersebut disederhanakan agar tes fokus pada respons penolakan akses; targeted tests kemudian lulus 4/4.
+- Full regression: **150 passed**, 1 deprecation warning dari alias `anyio.abc.BlockingPortal` pada Starlette. `compileall -q backend frontend` lulus. `git diff --check` lulus; hanya ada peringatan normal Git mengenai konversi line ending LF ke CRLF.
+- Tidak ada perubahan kode produksi pada Track C3 karena route yang diperiksa sudah memiliki pemeriksaan otorisasi yang sesuai. Tes menggunakan database SQLite in-memory; database aktif tidak disentuh. Tidak ada commit/push.
+- Belum dilakukan pengujian manual visual di browser/Android.
+- Berikutnya: Track D — audit UX/stabilitas Flet, mulai dari startup/login, navigasi per role, ukuran layar kecil, state/error handling, serta konsistensi frontend dengan endpoint aktual.
+
+
+## Track D1 — Audit Frontend, Dependensi, dan Target Distribusi (2026-11-29)
+
+### Keputusan UI/UX
+- Gaya UI: modern semi-minimalis.
+- Tema: light saja.
+- Layout target: dashboard per role, navigasi jelas, ringkasan informatif, form dan tabel responsif.
+- Target distribusi: Android APK dan Windows EXE.
+- Tetap evaluasi Flet terlebih dahulu; jangan migrasi framework tanpa bukti kebutuhan.
+
+### Hasil audit aktual
+- Frontend saat ini berada di `frontend/app.py` (1783 baris) dan API client di `frontend/api.py`.
+- UI saat ini masih berupa rangkaian panel vertikal yang ditambahkan langsung ke `page`; belum memiliki shell dashboard/navigasi modern. Login dan ringkasan role juga masih sederhana.
+- Flet sudah diset ke `ThemeMode.LIGHT`, tetapi tema visual, hirarki informasi, navigasi, dan layout keseluruhan belum mencapai arah desain yang dipilih.
+- API client memakai `JEJAKKBM_API_URL`, default `http://127.0.0.1:8000`. Ini cocok untuk pengembangan lokal, tetapi belum cukup untuk APK Android yang perlu mengakses backend di komputer/server lain.
+- Entry point sekarang menjalankan Flet dengan `host=127.0.0.1`, port 8550, dan `WEB_BROWSER`; belum menjadi konfigurasi distribusi APK/EXE.
+- `requirements.txt` saat audit: FastAPI, Uvicorn, SQLAlchemy, Flet, HTTPX, openpyxl, ReportLab. `requirements-dev.txt` menambahkan pytest.
+- Environment aktual: Python 3.14.10, Flet 0.86.5, FastAPI 0.119.1, SQLAlchemy 2.1.9, HTTPX 0.28.1, openpyxl 3.1.5, ReportLab 4.5.1, pytest 9.2.0.
+- `pip check`: tidak ditemukan dependency yang rusak.
+- Flet CLI tersedia; versi Flet 0.86.5 dan Flutter 3.44.8 terdeteksi. Help CLI mengonfirmasi target build `apk` dan `windows` tersedia. Ini belum membuktikan toolchain Android/Windows siap atau aplikasi berhasil dibuild.
+- `flet doctor` hanya menampilkan versi Flet/Flutter/Python dan OS; belum ada bukti Android SDK/JDK/emulator atau perangkat Android terkonfigurasi.
+
+### Verifikasi sebelum redesign
+- `pytest -q`: 150 passed, 1 deprecation warning dari Starlette/AnyIO.
+- `compileall -q backend frontend`: lulus.
+- Git status saat audit menunjukkan perubahan yang sudah ada sebelumnya pada `JEJAKKBM_PROJECT_CONTEXT.md`, `README.md`, `backend/app/database.py`, `backend/app/main.py`, `backend/tests/test_api.py`, `frontend/app.py`, serta dua test baru yang belum tracked. Jangan membuang atau menimpa perubahan tersebut.
+- Audit ini belum mengubah kode aplikasi atau database.
+
+### Risiko arsitektur distribusi yang harus diselesaikan
+- APK tidak dapat memakai `127.0.0.1:8000` untuk mengakses backend di PC Windows. Konfigurasi API harus mendukung alamat server LAN atau server ter-host.
+- EXE juga membutuhkan keputusan apakah backend berjalan sebagai layanan/server terpisah atau dikemas dan dijalankan bersama aplikasi desktop. Jangan menganggap satu proses GUI otomatis menyediakan API backend.
+- SQLite saat ini cocok untuk pengembangan/satu server lokal; untuk pemakaian multi-perangkat, backend harus menjadi satu titik akses bersama. Jangan menaruh salinan database SQLite terpisah di tiap APK.
+- Build APK/EXE baru dilakukan setelah konfigurasi API, entry point, metadata aplikasi, dan cara menjalankan backend ditetapkan serta diuji.
+
+### Berikutnya
+- Track D2: buat fondasi shell UI modern semi-minimalis (light), navigasi per role, komponen visual konsisten, dan responsive layout. Pertahankan endpoint, business logic, dan alur yang telah diuji.
+- Track D3: rapikan halaman role satu per satu, dimulai dari alur utama dan dashboard; lanjutkan editor jadwal bergaya spreadsheet setelah fondasi UI stabil.
+- Track D4/D5: regression UI dan evaluasi nyata sebelum mengunci Flet sebagai pilihan akhir.
+- Track D6: siapkan konfigurasi backend/API untuk LAN/hosted, lalu uji build APK Android dan EXE Windows.
