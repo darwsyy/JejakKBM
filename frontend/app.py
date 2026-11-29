@@ -127,7 +127,8 @@ def main(page: ft.Page):
     page.padding = 20
     page.window_min_width = 360
     page.window_min_height = 600
-    page.scroll = ft.ScrollMode.AUTO
+    # Jangan biarkan root page ikut memanjang; scroll dikelola per panel.
+    page.scroll = None
 
     def notify(message, error=False):
         page.snack_bar = ft.SnackBar(
@@ -190,15 +191,15 @@ def main(page: ft.Page):
             )
         return ft.Container(
             content=ft.Column(items, spacing=5),
-            padding=16,
-            width=190,
+            padding=14,
+            width=160,
             bgcolor=ft.Colors.WHITE,
             border=ft.Border.all(1, ft.Colors.GREY_200),
             border_radius=14,
         )
 
     def show_login(message=None):
-        page.controls.clear()
+        page.clean()
         username = field("Username")
         password = field("Password", password=True)
         full_name = field("Nama lengkap (untuk admin pertama)")
@@ -273,7 +274,7 @@ def main(page: ft.Page):
         page.update()
 
     def show_home(user):
-        page.controls.clear()
+        page.clean()
         role = user["role"]
         name = user["full_name"]
 
@@ -309,7 +310,6 @@ def main(page: ft.Page):
                     ],
                     spacing=2,
                 ),
-                ft.Container(expand=True),
                 button("Logout", logout),
             ],
             alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
@@ -345,6 +345,7 @@ def main(page: ft.Page):
                         metric_card("Belum membuat", len(missing_classes)),
                     ],
                     wrap=True,
+                    width=max((page.width or 1280) - 400, 320),
                     spacing=12,
                 ),
                 ft.Text("Status jurnal", weight=ft.FontWeight.BOLD),
@@ -2445,7 +2446,8 @@ def main(page: ft.Page):
                 navigation_buttons.append(nav_button)
                 sidebar_controls.append(nav_button)
 
-            page.add(header, ft.Divider(color=ft.Colors.GREY_200))
+            divider = ft.Divider(color=ft.Colors.GREY_200)
+            dashboard_height = max((page.height or 800) - 180, 320)
 
             if (page.width or 1024) < 720:
                 section_selector = ft.Dropdown(
@@ -2458,7 +2460,17 @@ def main(page: ft.Page):
                     ],
                     on_change=lambda event: select_section(int(event.control.value)),
                 )
-                page.add(section_selector, content_area)
+                body = ft.Column(
+                    [
+                        section_selector,
+                        ft.Container(
+                            content=content_area,
+                            height=max(dashboard_height - 76, 240),
+                        ),
+                    ],
+                    spacing=12,
+                    height=dashboard_height,
+                )
             else:
                 sidebar = ft.Container(
                     content=ft.Column(
@@ -2467,22 +2479,28 @@ def main(page: ft.Page):
                         scroll=ft.ScrollMode.AUTO,
                     ),
                     width=230,
+                    height=dashboard_height,
                     padding=12,
                     bgcolor=ft.Colors.WHITE,
                     border=ft.Border.all(1, ft.Colors.GREY_200),
                     border_radius=16,
                 )
-                page.add(
-                    ft.Row(
-                        [
-                            sidebar,
-                            ft.Container(content=content_area, expand=True),
-                        ],
-                        spacing=18,
-                        vertical_alignment=ft.CrossAxisAlignment.START,
-                        expand=True,
-                    )
+                content_panel = ft.Container(
+                    content=content_area,
+                    expand=True,
+                    height=dashboard_height,
                 )
+                body = ft.Row(
+                    [sidebar, content_panel],
+                    spacing=18,
+                    vertical_alignment=ft.CrossAxisAlignment.STRETCH,
+                    height=dashboard_height,
+                )
+
+            # Struktur ini sengaja mengikuti layout diagnostik yang sudah
+            # terbukti tampil: header, divider, dan body menjadi kontrol page
+            # secara langsung, tanpa root Column tambahan.
+            page.add(header, divider, body)
 
         page.update()
 

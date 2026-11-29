@@ -1450,3 +1450,203 @@ Status:
 - Build EXE terbaru berhasil dan backend smoke test lulus.
 - Login/bootstrap end-to-end dan interaksi seluruh fitur masih perlu diuji oleh pengguna.
 - APK tetap ditunda sampai EXE memperoleh feedback dan arsitektur backend lintas perangkat ditentukan.
+
+
+## Track E3 — Perbaikan scroll layout dashboard (2026-11-29)
+
+Masukan pengguna: setelah login, dashboard admin dan menu terasa harus di-scroll jauh ke bawah; screenshot menunjukkan header/sidebar/konten tidak tertata dalam viewport.
+
+Temuan kode:
+- Root Page mengaktifkan `page.scroll = ft.ScrollMode.AUTO`, sementara `content_area` dan sidebar juga punya scroll masing-masing.
+- Sidebar Column tidak memakai `expand=True`; Row dashboard memakai cross-axis START, sehingga tinggi panel tidak mengisi sisa tinggi jendela secara konsisten.
+
+Perbaikan frontend:
+- Root page scroll dinonaktifkan (`page.scroll = None`) agar halaman tidak ikut memanjang.
+- Scroll tetap berada di area konten dan sidebar masing-masing.
+- Sidebar Column memakai `expand=True`.
+- Dashboard Row memakai `CrossAxisAlignment.STRETCH` agar panel sidebar dan konten mengisi tinggi viewport yang tersedia.
+- Tidak ada perubahan API, database, fitur bisnis, atau dependency.
+
+Verifikasi:
+- `pytest -q`: 171 passed, 1 deprecation warning.
+- `compileall -q backend frontend desktop_runtime.py`: lulus.
+- `git diff --check`: exit code 0.
+- Build ke folder dist standar sempat gagal pada tahap COLLECT karena EXE lama masih berjalan dan mengunci file `.pyd` di `dist\\JejakKBM`. Proses tersebut adalah instance aplikasi pengguna (PID 15636); tidak dihentikan agar sesi/data pengguna tidak terganggu.
+- Untuk menghindari overwrite file yang sedang digunakan, build berhasil dibuat ke folder terpisah `dist_layoutfix\\JejakKBM\\JejakKBM.exe`.
+- Smoke test build baru dengan LOCALAPPDATA sementara: backend `/health` = ok, Flet started = True, App session started = True; proses smoke test ditutup dan folder data sementara dibersihkan.
+- Belum ada screenshot visual setelah perbaikan scroll. Pengguna harus menutup instance lama sebelum menjalankan build baru agar dua versi tidak berjalan bersamaan dan mengakses database yang sama.
+- Database proyek dan sesi EXE lama pengguna tidak disentuh. Tidak ada commit/push.
+
+Status:
+- Build perbaikan tersedia di `dist_layoutfix\\JejakKBM\\JejakKBM.exe` beserta seluruh foldernya.
+- Setelah pengguna menutup aplikasi lama, jalankan EXE dari folder `dist_layoutfix\\JejakKBM`. Uji ulang apakah header tetap di tempat dan hanya sidebar/konten yang scroll.
+
+
+## Track E4 — Root layout correction after blank dashboard (2026-11-29)
+
+User tested Track E3 and reported that dashboard content became blank/grey and could not be scrolled. Screenshot shows app header/name still visible but the entire body area is an empty grey region.
+
+Root cause analysis:
+- Track E3 disabled `page.scroll` and attempted to let an expanding Row fill the available space, but the dashboard still added header, divider, and body as separate root page controls.
+- In this Flet layout, the body did not receive a reliable bounded height from the root, so nested scrollable controls had no usable viewport. The prior claim that per-panel scrolling was already fixed was premature and incorrect.
+
+Correction:
+- Rebuilt the authenticated dashboard as one root `ft.Column([header, divider, body], expand=True)`.
+- Desktop body is an expanding Row with independently scrollable sidebar and content panel.
+- Sidebar container now also expands vertically.
+- Mobile body is a Column containing the section selector and expanding content panel.
+- Root `page.scroll` remains disabled; scroll is intended to happen only inside sidebar/content panels.
+- No API/database/schema/feature/dependency changes.
+
+Verification:
+- Full tests: 171 passed, 1 Starlette/AnyIO deprecation warning.
+- compileall passed.
+- git diff --check passed (only line-ending warnings).
+- New build completed successfully in `dist_layoutfix2\\JejakKBM\\JejakKBM.exe` (18,165,931 bytes; 2026-11-29 19:07:44 local time).
+- Smoke test with temporary LOCALAPPDATA: backend health `ok`, Flet app started, app session started; exit code 0; temporary data removed.
+- Visual verification of the new root layout is still pending user test. Do not claim scroll UX is confirmed until screenshot/user feedback.
+- Previous `dist_layoutfix` build is superseded. Do not ask user to use it.
+- Existing project DB not modified; no commits/pushes.
+
+## Cleanup policy clarification
+
+Do not defer cleanup to a blind final deletion pass. Maintain a tracked classification of files as runtime-required, source-required, tests/dev-only, build artifacts, generated/temp, or confirmed-unused. Before deleting any candidate, inspect imports, build spec, packaging data, tests, and documentation references. Keep uncertain files until proven unused. Delete only confirmed-unused files and generated artifacts that can be safely regenerated; never delete the active database, user data, migrations, or backups as part of source cleanup. Cleanup is a separate audited track after EXE runtime is stable, not a substitute for fixing functional bugs.
+
+
+## Track E5 — Dashboard viewport bounded-height correction (2026-11-29)
+
+User tested `dist_layoutfix2` and reported the body remained a blank grey panel while the header rendered. Screenshot confirms dashboard body was not visible.
+
+Diagnosis from user's active `%LOCALAPPDATA%\\JejakKBM\\launcher.log`:
+- Backend started successfully.
+- Login returned HTTP 200.
+- Admin dashboard, users, classes, subjects, and schedule requests returned HTTP 200.
+- Flet app/session started successfully.
+- Therefore the failure is in desktop UI rendering/layout, not API/data loading or login.
+
+Changes in `frontend/app.py`:
+- Removed the scrollable content Column's `expand=True`.
+- Replaced the nested root Column/expanding Row layout with an explicit bounded-height dashboard body.
+- Dashboard body height is computed from `page.height` (fallback 800) minus 180 px, with a 320 px minimum.
+- Desktop sidebar and content panel receive explicit matching heights; their inner Columns own independent AUTO scrolling.
+- Mobile content panel gets a bounded height below its section selector.
+- Added `page.on_resize` handler to recalculate the body/panel heights when the window changes size.
+- Header and divider remain outside the scrollable body.
+
+Tests:
+- Updated FakePage with `height=900` so layout construction is exercised in tests.
+- Extended admin dashboard test to assert body viewport height, matching panel heights, and independent AUTO scroll on sidebar/content.
+- Full suite: 171 passed, 1 Starlette/AnyIO deprecation warning.
+- `compileall -q backend frontend desktop_runtime.py`: passed.
+- `git diff --check`: passed; only normal LF/CRLF notices.
+
+Build and smoke test:
+- New build created successfully at `dist_layoutfix3\\JejakKBM\\JejakKBM.exe`.
+- EXE size: 18,166,420 bytes; built 29 Nov 2026 19:16:14 local time.
+- Smoke test with temporary LOCALAPPDATA: health=ok, Flet started=True, session started=True, exit code 0; temporary data removed.
+- User's running `dist_layoutfix2` instance was not terminated. New build is in a separate folder to avoid locking/overwriting the running EXE.
+- Visual verification of `dist_layoutfix3` remains pending user test. Do not claim dashboard rendering is fixed until confirmed from screenshot.
+- Project DB untouched; no commit/push.
+
+
+## Track E6 — Restore content expansion inside bounded viewport (2026-11-29)
+
+User tested `dist_layoutfix3` under both Class Officer and Admin accounts. Both show the header/name/role correctly, but the entire dashboard body remains a uniform grey blank region. This confirms the issue is role-independent and in the shared dashboard layout, not a single role's data renderer.
+
+Latest source inspection:
+- `launcher.log` already showed login and all initial dashboard API requests return HTTP 200.
+- `show_home()` creates all role-specific sections before building the shared `content_area`.
+- `content_area` is a scrollable `ft.Column` placed inside `content_panel`, which now has an explicit fixed height.
+- Track E5 had removed `expand=True` from `content_area` while adding an explicit height to its parent. That leaves the scrollable child without instructions to fill the bounded viewport.
+
+Correction:
+- Restored `expand=True` on `content_area`, now that its parent has an explicit height. This is deliberately different from E4: expansion is now constrained by a known viewport rather than an unbounded Row.
+- Extended `test_admin_dashboard_shows_metrics_and_missing_classes` to assert the content column has AUTO scroll and `expand is True` inside a positive-height parent.
+- No business logic, API, DB, or dependency changes.
+
+Verification:
+- 171 tests passed, 1 Starlette/AnyIO deprecation warning.
+- compileall passed.
+- git diff --check passed (only LF/CRLF notices).
+- Fresh build successful: `dist_layoutfix4\\JejakKBM\\JejakKBM.exe`, 18,166,429 bytes, built 29 Nov 2026 19:21:05 local time.
+- Isolated LOCALAPPDATA smoke test: backend health=ok, Flet started=True, session started=True, exit code 0; temp data removed.
+- Important: the fix is still not visually verified by assistant. User must test this exact build. Do not state resolved until the dashboard content visibly appears and can scroll.
+- No active DB touched, no commits/pushes.
+
+
+## Track E7 — Root cause confirmed: header expanding spacer (2026-11-29)
+
+The repeated grey dashboard was finally isolated using native Flet screenshots and a minimal layout probe.
+
+Root cause:
+- The shared dashboard header contained an unnecessary `ft.Container(expand=True)` between the identity Column and Logout button inside a Row.
+- In the packaged desktop Flet layout this spacer consumed/warped the available layout space, leaving the dashboard body invisible behind a uniform grey region.
+- Multiple old build folders/processes were not the cause. Process inspection showed one active JejakKBM launcher and one Flet child at a time during the controlled test.
+
+Fixes in `frontend/app.py`:
+- Removed the expanding spacer from the header Row. The existing `SPACE_BETWEEN` alignment is sufficient to position identity and Logout.
+- Replaced direct `page.controls.clear()` calls with supported `page.clean()` for login/home screen replacement.
+- Reduced metric-card width from 190 to 160 and bounded the metric Row width from the current page width, so cards wrap instead of clipping off the right edge.
+- Temporary layout-probe and temporary dashboard-test code was removed after verification. Normal startup/login flow is restored.
+- No backend, API, DB schema, business logic, or dependency changes.
+
+Visual verification:
+- Minimal native probe with the real header and a two-panel Row rendered both sidebar and content after removing the spacer.
+- Complete Admin dashboard rendered in a native Flet desktop window using an isolated copy of the DB and a temporary test-only admin account.
+- Screenshot showed the real sidebar navigation, Ringkasan hari ini, four metrics, journal status chips, and classes without journals.
+- All initial dashboard API requests returned HTTP 200.
+- Metric cards are now narrower and the metrics Row has an explicit responsive width to avoid horizontal clipping; this final width adjustment passed automated layout construction tests but has not yet had a separate post-adjustment visual screenshot.
+
+Automated verification after cleanup of probe code:
+- 171 passed, 1 Starlette/AnyIO deprecation warning.
+- `compileall -q backend frontend desktop_runtime.py`: passed.
+- `git diff --check`: passed; only normal LF/CRLF notices.
+- Next: build final EXE and run isolated startup/health smoke test. User data and original project DB must remain untouched.
+- No commits/pushes.
+
+
+### Track E7 final packaged build result
+
+- Final EXE rebuilt after removing all temporary probe/test branches.
+- Path: `dist\\JejakKBM\\JejakKBM.exe`
+- Size: 18,166,109 bytes; build timestamp 29 Nov 2026 20:21:19 local time.
+- Automated checks: 171 passed, 1 Starlette/AnyIO deprecation warning; compileall passed; git diff --check passed.
+- Packaged smoke test used a fresh isolated LOCALAPPDATA directory with an empty SQLite file (so the project DB was not copied or changed): database initialized, backend health HTTP 200, Flet started, session started, native login window rendered.
+- Temporary smoke directory and app processes were cleaned afterward.
+- Original project DB remained 241,664 bytes with last-write timestamp 29 Nov 2026 12:17:37; no test wrote to it.
+- Source-level full Admin dashboard visual test was performed with a separate copied DB and temporary admin account; all initial dashboard API calls returned HTTP 200. That temporary DB/account was removed.
+- Remaining validation: user should test final packaged EXE with their real account and confirm the dashboard on their Windows display. The metrics width change is included but not separately screenshot-verified after that last adjustment.
+- Build folders from diagnostic iterations are retained temporarily for the agreed final artifact audit; do not distribute them. The only current candidate for normal testing/distribution is `dist\\JejakKBM\\` as a whole folder.
+
+
+## Track E8 — Post-success artifact cleanup and test revalidation (2026-11-29)
+
+User confirmed the final desktop EXE launches successfully. Started the final project audit and removed only confirmed generated artifacts:
+- Removed 12 old diagnostic package folders: `dist_cleanprobe`, `dist_flatprobe`, `dist_layoutfix` through `dist_layoutfix6`, and `dist_layoutprobe` through `dist_layoutprobe4`. Each was approximately 99.2 MB (~1.19 GB total); all were untracked generated builds, not source or user data.
+- Removed PyInstaller intermediate `build/`, generated `JejakKBM.spec`, pytest cache, and Python `__pycache__` folders.
+- Preserved the current tested `dist/JejakKBM/` folder and EXE (18,166,109 bytes, 29 Nov 2026 20:21:19 local time), `.venv/`, Git repository, all source files, requirements, and project DB.
+- Verified project DB remained 241,664 bytes with original last-write timestamp 29 Nov 2026 12:17:37. No application process was running during cleanup.
+- Re-ran full tests after cleanup: 171 passed, 1 existing Starlette/AnyIO deprecation warning. compileall and git diff --check passed (exit code 0).
+- Git status after cleanup contains only intended source edits: modified `JEJAKKBM_PROJECT_CONTEXT.md`, `backend/tests/test_frontend_startup.py`, and `frontend/app.py`; no untracked diagnostic build folders remain.
+
+Next audit findings to handle carefully:
+- `README.md` still contains some older development/browser-run instructions and endpoint descriptions that should be reconciled with the current native desktop GUI and current app behavior.
+- `backend/create_db.py` currently includes `DROP TABLE IF EXISTS teacher_absence_reports`. Do not run this script against user data casually; this statement deletes a legacy table. Decide on a backed-up migration policy before any destructive schema cleanup. Desktop runtime initialization itself does not execute this DROP.
+- Next work: source/dependency/documentation audit, then end-to-end role workflow acceptance testing. Do not start APK until EXE workflows and cleanup are accepted.
+- No commit/push.
+
+
+
+## Track E9 — Source/dependency safety audit (2026-11-29)
+
+- Inspected `desktop_runtime.py`, `frontend/api.py`, `backend/app/database.py`, `backend/create_db.py`, `build_windows.ps1`, requirements, and README.
+- Found a destructive legacy cleanup in `backend/create_db.py`: `DROP TABLE IF EXISTS teacher_absence_reports`. Removed it. The setup script now only creates missing tables and adds the two auth columns; it does not drop historical tables.
+- Added regression test `backend/tests/test_create_db_script.py`: creates an isolated SQLite database with an unmapped legacy table + sentinel row, runs create_db.py against that temporary DB, and asserts the table/row survives.
+- Corrected README documentation: source-dev DB vs packaged EXE DB location; marked old demo seeder as development-only/legacy and not safe for real data; updated teacher review wording; corrected attendance statuses; clarified native desktop GUI and automatic backend; replaced outdated browser GUI launch instructions with separate source-development and EXE instructions.
+- Removed duplicate `httpx` declaration from `requirements-dev.txt`; it remains declared in `requirements.txt`.
+- Validation: `pip check` reports no broken requirements; full suite 172 passed, 1 existing Starlette/AnyIO deprecation warning; compileall passed; git diff --check passed.
+- Project-root database remains 241,664 bytes and retains original last-write timestamp 29 Nov 2026 12:17:37. The new regression test uses only a temporary DB; no user data touched.
+- Git changes: modified README, create_db.py, requirements-dev.txt, context doc; existing modified frontend/test files remain; added test_create_db_script.py. No commits/pushes.
+- No EXE rebuild was necessary for this track: runtime/UI source included in the existing EXE did not change; only dev database utility, docs, test, and dev requirements changed. Rebuild after future runtime/UI changes.
+
+Next: inspect/execute end-to-end role workflows on an isolated test database, preferably API-backed test clients and native UI smoke checks, before any further pruning. Do not remove legacy models/endpoints until references, compatibility needs, and tests are mapped. APK remains deferred.

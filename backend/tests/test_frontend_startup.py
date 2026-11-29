@@ -14,9 +14,13 @@ class FakePage:
         self.controls = []
         self.services = []
         self.width = None
+        self.height = 900
 
     def add(self, *controls):
         self.controls.extend(controls)
+
+    def clean(self):
+        self.controls.clear()
 
     def update(self):
         pass
@@ -473,6 +477,25 @@ def test_admin_dashboard_shows_daily_metrics_and_navigation(monkeypatch):
     assert "DATA MASTER" in visible_text
     assert "JADWAL" in visible_text
     assert "LAPORAN" in visible_text
+
+    # Header tidak boleh memiliki spacer expand yang menelan ruang dashboard.
+    assert len(page.controls) == 3
+    dashboard_header = page.controls[0]
+    assert isinstance(dashboard_header, ft.Row)
+    assert len(dashboard_header.controls) == 2
+    assert not any(
+        isinstance(control, ft.Container) and control.expand
+        for control in dashboard_header.controls
+    )
+    dashboard_body = page.controls[2]
+    assert isinstance(dashboard_body, ft.Row)
+    assert dashboard_body.height >= 320
+    sidebar, content_panel = dashboard_body.controls
+    assert sidebar.height == dashboard_body.height
+    assert content_panel.height == dashboard_body.height
+    assert sidebar.content.scroll == ft.ScrollMode.AUTO
+    assert content_panel.content.scroll == ft.ScrollMode.AUTO
+    assert content_panel.content.expand is True
 
     _click(page, "Data pengguna")
     visible_text = [

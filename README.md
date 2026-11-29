@@ -47,13 +47,13 @@ Saat dijalankan, aplikasi:
 Log startup tersedia di `%LOCALAPPDATA%\JejakKBM\launcher.log`. Backup database tetap disarankan sebelum mengganti versi aplikasi.
 
 ## Menyiapkan database
-Database aktif selalu berada di file `jejak_kbm.db` pada folder utama proyek (`JejakKBM/jejak_kbm.db`). Lokasinya tidak bergantung pada folder kerja terminal saat backend dijalankan. Jangan membuat atau mengedit file database lain di dalam `backend/`.
+Untuk mode pengembangan dari source, database berada di `jejak_kbm.db` pada folder utama proyek. Untuk EXE Windows, database aktif berada di `%LOCALAPPDATA%\JejakKBM\jejak_kbm.db`. Kedua mode tidak memakai file database di dalam `backend/`. Jangan mengedit database langsung saat aplikasi berjalan; gunakan fitur aplikasi atau utilitas backup/restore.
 
 ```powershell
 & ".\.venv\Scripts\python.exe" backend/create_db.py
 ```
 
-Perintah tersebut membuat file `jejak_kbm.db` dan tabel yang diperlukan jika belum tersedia, termasuk data pengguna, kelas, petugas kelas, dan jadwal. Untuk melihat isi tabel secara visual, buka file `jejak_kbm.db` menggunakan aplikasi DB Browser for SQLite. Jangan mengedit atau menghapus record saat server berjalan; gunakan aplikasi JejakKBM atau backup sebelum perubahan database langsung.
+Perintah tersebut membuat file database mode pengembangan dan tabel yang belum tersedia. Skrip ini tidak boleh digunakan untuk menghapus atau membersihkan data historis. Untuk EXE, database pengguna berada di `%LOCALAPPDATA%\JejakKBM`. Jangan mengedit record saat aplikasi berjalan; buat backup sebelum melakukan pemeriksaan atau perubahan database langsung.
 
 ## Mengisi data contoh (opsional)
 
@@ -63,7 +63,7 @@ Setelah database disiapkan, jalankan:
 & ".\.venv\Scripts\python.exe" backend/seed_demo.py
 ```
 
-Perintah ini membuat akun demo (`demo_admin`, `demo_guru`, `demo_petugas`), kelas, satu siswa, mata pelajaran, jadwal dua JP pada hari Senin, dan penugasan piket untuk Senin terdekat. Hasil perintah menampilkan ID akun, ID kelas, ID siswa, dan tanggal piket. Aman dijalankan berulang kali karena data yang sudah ada tidak dibuat ulang. Akun demo belum memiliki password; gunakan `demo_admin` saat membuat admin pertama melalui `/auth/bootstrap`, lalu admin mengatur password guru dan petugas melalui endpoint admin. Gunakan hanya untuk database latihan, bukan data sekolah sungguhan.
+Skrip ini merupakan fixture pengembangan lama untuk membuat akun, kelas, profil guru, satu record siswa bernama, mata pelajaran, jadwal, dan penugasan piket. Skrip ini tidak menyiapkan seluruh alur absensi anonim terbaru dan akun yang dibuat belum memiliki password. Jangan jalankan pada database sekolah atau database EXE yang berisi data nyata. Untuk pengujian aplikasi saat ini, gunakan database latihan terpisah dan buat akun melalui setup awal aplikasi.
 
 ## Menjalankan API
 
@@ -178,7 +178,7 @@ Secret production wajib minimal 32 karakter. Simpan nilainya dengan aman dan gun
 - Riwayat petugas jurnal disimpan per periode tanggal. Periode untuk kelas yang sama tidak boleh bertumpang tindih; `end_date` boleh kosong untuk penugasan yang masih berjalan.
 - Satu kelas hanya memiliki satu jurnal per tanggal. Pembuatan jurnal memeriksa periode petugas dan aman diulang tanpa membuat jurnal duplikat. Jurnal baru berstatus `DRAFT`.
 - Sesi pembelajaran hanya memakai slot `LESSON` yang berurutan pada hari jurnal, memiliki mata pelajaran yang sama, dan diajar oleh guru yang ditetapkan pada jadwal. Waktu aktual serta materi dicatat pada sesi.
-- Absensi disimpan per siswa dan per JP. Hanya guru pengajar sesi yang dapat mengisi; siswa harus berasal dari kelas jurnal. Status sementara: `PRESENT`, `SICK`, `PERMITTED`, `ABSENT`.
+- Absensi disimpan per siswa dan per JP. Hanya guru pengajar sesi yang dapat mengisi; siswa harus berasal dari kelas jurnal. Status yang digunakan: `PRESENT`, `SICK`, `PERMITTED`, `DISPENSED`, dan `ABSENT`. Untuk absensi kelas pada alur terbaru, gunakan roster anonim berdasarkan nomor absen.
 
 
 ### Absensi massal dan kelengkapan
@@ -200,7 +200,7 @@ Secret production wajib minimal 32 karakter. Simpan nilainya dengan aman dan gun
 - `GET /reviews/inbox` menampilkan jurnal berstatus `SUBMITTED` atau `RESUBMITTED`.
 - `POST /journals/{journal_id}/review` menerima `reviewer_user_id`, `decision` (`APPROVE`, `REQUEST_REVISION`, atau `REJECT`), dan `notes`. Catatan wajib untuk revisi atau penolakan.
 - `GET /journals/{journal_id}/reviews` menampilkan riwayat pemeriksaan.
-- Keputusan mengubah status jurnal menjadi `APPROVED`, `REVISION_REQUIRED`, atau `REJECTED`. Saat ini pemeriksa divalidasi sebagai akun guru aktif; penugasan guru piket khusus dan alur edit/resubmit akan dibuat pada tahap berikutnya.
+- Keputusan mengubah status jurnal menjadi `APPROVED`, `REVISION_REQUIRED`, atau `REJECTED`. Pemeriksa divalidasi sebagai akun guru aktif yang terdaftar sebagai guru piket pada tanggal jurnal. Alur revisi dan pengiriman ulang tersedia melalui endpoint revisi.
 
 
 ### Revisi dan pengiriman ulang jurnal
@@ -278,27 +278,34 @@ Secret production wajib minimal 32 karakter. Simpan nilainya dengan aman dan gun
 
 ## GUI Python (Flet)
 
-GUI menggunakan Python + Flet. Tidak ada file HTML, CSS, atau JavaScript yang ditulis sebagai source GUI project. Flet mengurus tampilan browser, sementara kode UI tetap berada di `frontend/app.py`. Tampilan jadwal mengajar guru diperbarui otomatis setiap 30 detik, tetap tersedia tombol pembaruan manual, dan proses refresh tidak memblokir UI saat menunggu API.
+GUI menggunakan Python + Flet dan kode tampilannya berada di `frontend/app.py`. Pada EXE Windows, Flet berjalan sebagai aplikasi desktop native; pengguna tidak perlu membuka browser atau menjalankan server secara manual. Backend FastAPI dijalankan otomatis oleh `desktop_runtime.py` pada loopback dengan port yang dipilih otomatis. Tampilan jadwal mengajar guru diperbarui otomatis setiap 30 detik dan menyediakan tombol pembaruan manual.
 
-## Menjalankan aplikasi GUI (Python Flet)
+## Menjalankan aplikasi
 
-JejakKBM menggunakan Flet untuk GUI. Kode tampilan berada di `frontend/app.py` dan ditulis dengan Python. FastAPI tetap menjadi backend dan SQLite menjadi database.
+### Pengguna Windows (EXE)
 
-1. Buka terminal pertama di folder utama project, lalu jalankan backend menggunakan Python dari virtual environment proyek:
+Jalankan `dist/JejakKBM/JejakKBM.exe` dari folder hasil build. Distribusikan seluruh folder `dist/JejakKBM`, bukan EXE saja. Backend lokal dimulai otomatis; browser, terminal server, dan program pendamping tidak diperlukan. Data disimpan di `%LOCALAPPDATA%\\JejakKBM`.
 
-   ```powershell
-   & ".\.venv\Scripts\python.exe" -m uvicorn app.main:app --app-dir backend --reload
-   ```
+Pada penggunaan pertama, buat akun admin melalui bagian **Setup awal administrator** di layar login. Jika database sudah memiliki admin, login menggunakan akun tersebut.
 
-2. Buka terminal kedua di folder utama project, lalu jalankan GUI:
+### Pengembangan dari source
 
-   ```powershell
-   & ".\.venv\Scripts\python.exe" -m frontend.app
-   ```
+Pasang dependency melalui `requirements-dev.txt`, lalu jalankan backend dan GUI secara terpisah.
 
-3. Untuk pengujian lokal, GUI dibuka melalui `http://127.0.0.1:8550/JejakKBM`. Backend menggunakan `http://127.0.0.1:8000`; dokumentasi API tersedia di `http://127.0.0.1:8000/docs`. Jangan gunakan `0.0.0.0` sebagai alamat browser: alamat tersebut hanya digunakan sebagai alamat bind server saat akses jaringan lokal dikonfigurasi.
+Terminal pertama:
 
-Jika dependency belum terpasang, jalankan `& ".\.venv\Scripts\python.exe" -m pip install -r requirements.txt`. Pada penggunaan pertama, buat admin melalui bagian **Setup awal** di layar login. Setelah itu admin dapat membuat akun pengguna dan mengatur password awalnya.
+```powershell
+& ".\.venv\Scripts\python.exe" -m uvicorn app.main:app --app-dir backend --reload
+```
+
+Terminal kedua:
+
+```powershell
+$env:JEJAKKBM_API_URL = "http://127.0.0.1:8000"
+& ".\.venv\Scripts\python.exe" -m frontend.app
+```
+
+Dokumentasi API pengembangan tersedia di `http://127.0.0.1:8000/docs`. Langkah ini hanya untuk developer, bukan untuk menjalankan EXE.
 
 
 ### Backup dan restore database SQLite
