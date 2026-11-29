@@ -2116,6 +2116,121 @@ def test_attendance_report_rejects_invalid_date_range(client):
     assert response.status_code == 422
 
 
+def test_weekly_schedule_save_updates_slots_and_assignments_atomically(client):
+    classroom = create_classroom(client, "X TKJ Weekly").json()
+    teacher = create_user(client, "guru_weekly", role="teacher").json()
+    subject = client.post("/subjects", json={"name": "Matematika Weekly"}).json()
+    url = f"/classes/{classroom['id']}/schedule-week"
+
+    payload = {
+        "slots": [
+            {
+                "day_of_week": "Monday", "slot_order": 1, "jp_number": 1,
+                "start_time": "07:00", "end_time": "07:45", "slot_type": "ASSEMBLY",
+            },
+            {
+                "day_of_week": "Monday", "slot_order": 2, "jp_number": 2,
+                "start_time": "07:45", "end_time": "08:30", "slot_type": "LESSON",
+                "teacher_id": teacher["id"], "subject_id": subject["id"],
+            },
+            {
+                "day_of_week": "Monday", "slot_order": 3, "jp_number": None,
+                "start_time": "10:00", "end_time": "10:15", "slot_type": "BREAK",
+            },
+            {
+                "day_of_week": "Tuesday", "slot_order": 1, "jp_number": 1,
+                "start_time": "07:00", "end_time": "07:45", "slot_type": "LESSON",
+            },
+        ]
+    }
+    saved = client.put(url, json=payload)
+    week = client.get(url).json()
+
+    assert saved.status_code == 200
+    assert saved.json() == {"saved_slots": 4, "deleted_slots": 0}
+    monday_lesson = next(item for item in week if item["day_of_week"] == "Monday" and item["slot_type"] == "LESSON")
+    assert monday_lesson["teacher_id"] == teacher["id"]
+    assert monday_lesson["teacher_name"] == teacher["full_name"]
+    assert monday_lesson["subject_id"] == subject["id"]
+    assert monday_lesson["subject_name"] == subject["name"]
+
+
+def test_weekly_schedule_rejects_invalid_monday_and_friday_special_slots(client):
+    classroom = create_classroom(client, "X TKJ Special Days").json()
+    url = f"/classes/{classroom['id']}/schedule-week"
+
+    invalid_monday = client.put(url, json={"slots": [{
+        "day_of_week": "Monday", "slot_order": 1, "jp_number": 1,
+        "start_time": "07:00", "end_time": "07:45", "slot_type": "LESSON",
+    }]})
+    invalid_friday = client.put(url, json={"slots": [{
+        "day_of_week": "Friday", "slot_order": 1, "jp_number": 1,
+        "start_time": "07:00", "end_time": "07:45", "slot_type": "LESSON",
+    }]})
+
+    assert invalid_monday.status_code == 422
+    assert "Senin JP 1 wajib berupa Apel" in str(invalid_monday.json()["detail"])
+    assert invalid_friday.status_code == 422
+    assert "Jumat JP 1 dan JP 2 wajib bertipe Kokurikuler" in str(
+        invalid_friday.json()["detail"]
+    )
+    assert client.get(url).json() == []
+
+
+def test_weekly_schedule_conflict_keeps_existing_data_unchanged(client):
+    classroom = create_classroom(client, "X TKJ Weekly Atomic").json()
+    base = {
+        "day_of_week": "Tuesday", "slot_order": 1, "jp_number": 1,
+        "start_time": "07:00", "end_time": "07:45", "slot_type": "LESSON",
+    }
+    created = client.post(
+        f"/classes/{classroom['id']}/schedule-slots", json=base
+    ).json()
+    response = client.put(
+        f"/classes/{classroom['id']}/schedule-week",
+        json={"slots": [
+            {
+                **base, "id": created["id"], "start_time": "08:00",
+                "end_time": "08:45",
+            },
+            {
+                "day_of_week": "Tuesday", "slot_order": 2, "jp_number": 2,
+                "start_time": "08:30", "end_time": "09:15", "slot_type": "LESSON",
+            },
+        ]},
+    )
+
+    assert response.status_code == 409
+    current = client.get(
+        f"/classes/{classroom['id']}/schedule-slots?day=Tuesday"
+    ).json()
+    assert len(current) == 1
+    assert current[0]["id"] == created["id"]
+    assert current[0]["start_time"] == "07:00"
+
+
+def test_weekly_schedule_rejects_duplicate_jp_without_partial_save(client):
+    classroom = create_classroom(client, "X TKJ Weekly Duplicate").json()
+    response = client.put(
+        f"/classes/{classroom['id']}/schedule-week",
+        json={"slots": [
+            {
+                "day_of_week": "Tuesday", "slot_order": 1, "jp_number": 1,
+                "start_time": "07:00", "end_time": "07:45", "slot_type": "LESSON",
+            },
+            {
+                "day_of_week": "Tuesday", "slot_order": 2, "jp_number": 1,
+                "start_time": "07:45", "end_time": "08:30", "slot_type": "LESSON",
+            },
+        ]},
+    )
+
+    assert response.status_code == 409
+    assert client.get(
+        f"/classes/{classroom['id']}/schedule-week"
+    ).json() == []
+
+
 
 def test_schedule_slot_rejects_overlapping_time(client):
     classroom = create_classroom(client, "X TKJ 1").json()
@@ -2219,6 +2334,17 @@ def test_schedule_slot_used_by_journal_cannot_be_deleted(client):
     assert "riwayat jurnal" in response.json()["detail"].lower()
     schedule = client.get("/classes/1/schedule-slots?day=Monday")
     assert any(slot["id"] == slot_ids[0] for slot in schedule.json())
+
+
+def test_weekly_schedule_cannot_remove_slot_used_by_journal(client):
+    session, teacher, student, slot_ids = setup_session_with_student(client)
+
+    response = client.put("/classes/1/schedule-week", json={"slots": []})
+
+    assert response.status_code == 409
+    assert "dipakai jurnal" in response.json()["detail"].lower()
+    schedule = client.get("/classes/1/schedule-slots").json()
+    assert {slot["id"] for slot in schedule}.issuperset(set(slot_ids))
 
 
 def test_approved_journal_cannot_be_changed_again(client):

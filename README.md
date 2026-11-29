@@ -27,8 +27,26 @@ py -3.14 -m venv .venv
 
 Jika environment sudah pernah dibuat, tidak perlu membuatnya lagi. **Aktivasi virtual environment tidak wajib**. Gunakan interpreter proyek secara langsung melalui `& ".\.venv\Scripts\python.exe"` agar PowerShell Execution Policy tidak menghalangi `Activate.ps1` dan perintah selalu memakai dependency proyek.
 
-## Menyiapkan database
+## Build aplikasi Windows (EXE)
 
+Build desktop menggunakan Flet + PyInstaller. Backend FastAPI dijalankan otomatis di loopback saat aplikasi dibuka; pengguna tidak perlu menyalakan server lewat terminal.
+
+```powershell
+& ".\.venv\Scripts\python.exe" -m pip install -r requirements-dev.txt
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build_windows.ps1
+```
+
+Hasil build berada di `dist/JejakKBM/JejakKBM.exe`. **Distribusikan seluruh folder `dist/JejakKBM`, bukan EXE sendirian**, karena file runtime pendamping berada di folder `_internal`.
+
+Saat dijalankan, aplikasi:
+- Menjalankan API lokal pada alamat loopback dan port yang dipilih otomatis.
+- Menyimpan database, secret token, dan log di `%LOCALAPPDATA%\JejakKBM`.
+- Menyalin database proyek lama ke lokasi data pengguna hanya jika database tujuan belum ada; database sumber tidak dihapus atau ditimpa.
+- Membuat tabel yang belum ada dan menambahkan kolom autentikasi yang diperlukan tanpa menghapus tabel historis.
+
+Log startup tersedia di `%LOCALAPPDATA%\JejakKBM\launcher.log`. Backup database tetap disarankan sebelum mengganti versi aplikasi.
+
+## Menyiapkan database
 Database aktif selalu berada di file `jejak_kbm.db` pada folder utama proyek (`JejakKBM/jejak_kbm.db`). Lokasinya tidak bergantung pada folder kerja terminal saat backend dijalankan. Jangan membuat atau mengedit file database lain di dalam `backend/`.
 
 ```powershell

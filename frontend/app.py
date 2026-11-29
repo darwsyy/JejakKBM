@@ -2,10 +2,12 @@
 
 import asyncio
 from datetime import date
+from pathlib import Path
 
 import flet as ft
 
 from frontend.api import ApiClient
+from frontend.schedule_excel import export_schedule_xlsx, import_schedule_xlsx
 
 
 def suggest_next_schedule_values(slots):
@@ -35,6 +37,80 @@ def suggest_next_schedule_values(slots):
         "start_time": format_time(start_minutes),
         "end_time": format_time(end_minutes),
     }
+
+
+def default_schedule_slot_type(day, jp_number):
+    """Choose the fixed school activity type for special weekday JP slots."""
+    if day == "Monday" and jp_number == 1:
+        return "ASSEMBLY"
+    if day == "Friday" and jp_number in (1, 2):
+        return "COCURRICULAR"
+    return "LESSON"
+
+
+def validate_schedule_week_draft(slots):
+    """Return client-side validation messages before submitting a weekly draft."""
+    errors = []
+    seen_orders = set()
+    seen_jp = set()
+    by_day = {}
+    for slot in slots:
+        day = slot["day_of_week"]
+        order_key = (day, slot["slot_order"])
+        if order_key in seen_orders:
+            errors.append(f"{day}: urutan slot {slot['slot_order']} duplikat.")
+        seen_orders.add(order_key)
+
+        jp = slot.get("jp_number")
+        if slot["slot_type"] == "LESSON" and jp is None:
+            errors.append(f"{day}: slot LESSON wajib memiliki nomor JP.")
+        if day == "Monday" and jp == 1 and (
+            slot["slot_type"] != "ASSEMBLY"
+            or slot["start_time"] != "07:00"
+            or slot["end_time"] != "07:45"
+        ):
+            errors.append("Senin JP 1 wajib berupa Apel (07:00-07:45).")
+        if day == "Friday" and jp in (1, 2) and slot["slot_type"] != "COCURRICULAR":
+            errors.append("Jumat JP 1 dan JP 2 wajib bertipe Kokurikuler.")
+        if slot["slot_type"] != "LESSON" and (
+            slot.get("teacher_id") or slot.get("subject_id")
+        ):
+            errors.append(f"{day}: guru/mapel hanya boleh dipasang pada slot LESSON.")
+        if jp is not None:
+            jp_key = (day, jp)
+            if jp_key in seen_jp:
+                errors.append(f"{day}: JP {jp} duplikat.")
+            seen_jp.add(jp_key)
+        try:
+            start_parts = slot["start_time"].split(":")
+            end_parts = slot["end_time"].split(":")
+            if len(start_parts) != 2 or len(end_parts) != 2:
+                raise ValueError
+            start_hour, start_minute = map(int, start_parts)
+            end_hour, end_minute = map(int, end_parts)
+            if not (
+                0 <= start_hour <= 23 and 0 <= start_minute <= 59
+                and 0 <= end_hour <= 23 and 0 <= end_minute <= 59
+            ):
+                raise ValueError
+            start_total = start_hour * 60 + start_minute
+            end_total = end_hour * 60 + end_minute
+            if end_total <= start_total:
+                errors.append(f"{day}: jam selesai harus setelah jam mulai.")
+            if jp is not None and end_total - start_total != 45:
+                errors.append(f"{day}: slot bernomor JP harus berdurasi 45 menit.")
+        except (AttributeError, TypeError, ValueError):
+            errors.append(f"{day}: format waktu harus HH:MM yang valid.")
+            continue
+        by_day.setdefault(day, []).append((start_total, end_total))
+
+    for day, times in by_day.items():
+        ordered = sorted(times)
+        for previous, current in zip(ordered, ordered[1:]):
+            if current[0] < previous[1]:
+                errors.append(f"{day}: terdapat waktu slot yang bertabrakan.")
+                break
+    return errors
 
 
 def main(page: ft.Page):
@@ -103,6 +179,24 @@ def main(page: ft.Page):
             width=None,
         )
 
+    def metric_card(label, value, description=None):
+        items = [
+            ft.Text(label, size=12, color=ft.Colors.GREY_700),
+            ft.Text(str(value), size=28, weight=ft.FontWeight.BOLD),
+        ]
+        if description:
+            items.append(
+                ft.Text(description, size=11, color=ft.Colors.GREY_600)
+            )
+        return ft.Container(
+            content=ft.Column(items, spacing=5),
+            padding=16,
+            width=190,
+            bgcolor=ft.Colors.WHITE,
+            border=ft.Border.all(1, ft.Colors.GREY_200),
+            border_radius=14,
+        )
+
     def show_login(message=None):
         page.controls.clear()
         username = field("Username")
@@ -159,7 +253,7 @@ def main(page: ft.Page):
                             full_name, admin_password,
                             button("Buat admin pertama", bootstrap),
                             ft.Text(
-                                message or "Pastikan backend FastAPI aktif di http://127.0.0.1:8000.",
+                                message or "Jika koneksi gagal, periksa konfigurasi backend. Pada aplikasi Windows, lihat launcher.log di %LOCALAPPDATA%\\JejakKBM.",
                                 color=ft.Colors.GREY_700,
                                 size=12,
                             ),
@@ -229,12 +323,46 @@ def main(page: ft.Page):
                 {"report_date": str(date.today())},
                 fallback={},
             )
+            status_counts = dashboard.get("status_counts", {})
+            missing_classes = dashboard.get("missing_classes", [])
+            submitted_count = sum(
+                status_counts.get(status, 0)
+                for status in (
+                    "SUBMITTED", "RESUBMITTED", "REVISION_REQUIRED",
+                    "APPROVED", "REJECTED",
+                )
+            )
             section("Ringkasan hari ini", [
-                ft.Text(f"Tanggal: {dashboard.get('report_date', date.today())}"),
-                ft.Text(f"Total kelas: {dashboard.get('total_classes', 0)}"),
-                ft.Text(f"Jurnal dibuat: {dashboard.get('total_journals', 0)}"),
-                ft.Text(f"Belum membuat jurnal: {', '.join(dashboard.get('missing_classes', [])) or '-'}"),
-                ft.Text(f"Status: {dashboard.get('status_counts', {})}"),
+                ft.Text(
+                    f"Pantauan jurnal sekolah • {dashboard.get('report_date', date.today())}",
+                    color=ft.Colors.GREY_700,
+                ),
+                ft.Row(
+                    [
+                        metric_card("Total kelas", dashboard.get("total_classes", 0)),
+                        metric_card("Jurnal tercatat", dashboard.get("total_journals", 0)),
+                        metric_card("Sudah dikirim", submitted_count),
+                        metric_card("Belum membuat", len(missing_classes)),
+                    ],
+                    wrap=True,
+                    spacing=12,
+                ),
+                ft.Text("Status jurnal", weight=ft.FontWeight.BOLD),
+                ft.Row(
+                    [
+                        ft.Chip(label=ft.Text(f"Draft {status_counts.get('DRAFT', 0)}")),
+                        ft.Chip(label=ft.Text(f"Menunggu / revisi {status_counts.get('SUBMITTED', 0) + status_counts.get('RESUBMITTED', 0) + status_counts.get('REVISION_REQUIRED', 0)}")),
+                        ft.Chip(label=ft.Text(f"Disetujui {status_counts.get('APPROVED', 0)}")),
+                        ft.Chip(label=ft.Text(f"Ditolak {status_counts.get('REJECTED', 0)}")),
+                    ],
+                    wrap=True,
+                    spacing=8,
+                ),
+                ft.Text("Kelas yang belum membuat jurnal", weight=ft.FontWeight.BOLD),
+                ft.Text(
+                    "\n".join(missing_classes) if missing_classes
+                    else "Semua kelas sudah memiliki jurnal untuk tanggal ini."
+                ),
             ])
 
             users = load_data("/users")
@@ -743,20 +871,58 @@ def main(page: ft.Page):
                 report_result,
             ])
 
-            schedule_class = ft.Dropdown(
-                label="Kelas jadwal", width=responsive_width(320),
-                options=[ft.DropdownOption(key=str(c["id"]), text=f"{c['name']} (ID {c['id']})") for c in classes],
+            # Jalur pembuatan/assignment slot satu-per-satu digantikan editor mingguan.
+            # Endpoint lama tetap ada untuk kompatibilitas, tetapi tidak ditampilkan di UI.
+            subjects = load_data("/subjects")
+            teachers = [u for u in users if u["role"] == "teacher"]
+
+            # Editor mingguan menyimpan perubahan di memori sampai tombol Simpan ditekan.
+            week_days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+            week_day_names = {
+                "Monday": "Senin", "Tuesday": "Selasa", "Wednesday": "Rabu",
+                "Thursday": "Kamis", "Friday": "Jumat", "Saturday": "Sabtu",
+            }
+            week_class = ft.Dropdown(
+                label="Kelas", width=responsive_width(320),
+                value=str(classes[0]["id"]) if classes else None,
+                options=[
+                    ft.DropdownOption(key=str(item["id"]), text=item["name"])
+                    for item in classes
+                ],
             )
-            schedule_day = ft.Dropdown(
-                label="Hari", width=responsive_width(320), value="Monday",
-                options=[ft.DropdownOption(key=d, text=d) for d in ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]],
+            week_grid = ft.Row(
+                spacing=10,
+                scroll=ft.ScrollMode.AUTO,
+                vertical_alignment=ft.CrossAxisAlignment.START,
             )
-            slot_order = field("Urutan slot", "1", width=150)
-            jp_number = field("Nomor JP (kosongkan untuk slot khusus)", "1", width=220)
-            slot_start = field("Mulai", "07:00", width=150)
-            slot_end = field("Selesai", "07:45", width=150)
-            slot_type = ft.Dropdown(
-                label="Jenis slot", width=responsive_width(320), value="LESSON",
+            week_status = ft.Text("Pilih kelas untuk memuat jadwal mingguan.")
+            week_draft = []
+            selected_week_key = {"value": None}
+            week_dirty = {"value": False}
+            loaded_week_class = {"value": week_class.value}
+            new_week_key = {"value": 0}
+            copied_week_slot = {"value": None}
+
+            editor_day = ft.Dropdown(
+                label="Hari", width=responsive_width(220), value="Monday",
+                options=[
+                    ft.DropdownOption(key=day, text=week_day_names[day])
+                    for day in week_days
+                ],
+            )
+            copy_target_day = ft.Dropdown(
+                label="Hari tujuan duplikasi", width=responsive_width(220),
+                options=[
+                    ft.DropdownOption(key=day, text=week_day_names[day])
+                    for day in week_days
+                ],
+            )
+            editor_order = field("Urutan slot", "1", width=130)
+            editor_jp = field("Nomor JP", "1", width=130)
+            editor_start = field("Mulai", "07:00", width=130)
+            editor_end = field("Selesai", "07:45", width=130)
+            editor_type = ft.Dropdown(
+                label="Jenis kegiatan", width=responsive_width(260), value="LESSON",
                 options=[
                     ft.DropdownOption(key="LESSON", text="Pelajaran"),
                     ft.DropdownOption(key="ASSEMBLY", text="Apel"),
@@ -766,241 +932,477 @@ def main(page: ft.Page):
                     ft.DropdownOption(key="SPECIAL_EVENT", text="Acara khusus"),
                 ],
             )
+            editor_subject = ft.Dropdown(
+                label="Mata pelajaran (opsional)", width=responsive_width(300),
+                options=[ft.DropdownOption(key="", text="— Belum ditetapkan —")] + [
+                    ft.DropdownOption(key=str(item["id"]), text=item["name"])
+                    for item in subjects
+                ],
+            )
+            editor_teacher = ft.Dropdown(
+                label="Guru pengajar (opsional)", width=responsive_width(300),
+                options=[ft.DropdownOption(key="", text="— Belum ditetapkan —")] + [
+                    ft.DropdownOption(key=str(item["id"]), text=item["full_name"])
+                    for item in teachers
+                ],
+            )
+            editor_fields = ft.Column([
+                editor_day,
+                ft.Row([editor_order, editor_jp, editor_start, editor_end], wrap=True),
+                editor_type,
+                editor_subject,
+                editor_teacher,
+            ], spacing=10)
 
-            def update_slot_type(_=None):
-                is_lesson = slot_type.value == "LESSON"
-                jp_number.disabled = not is_lesson
-                if not is_lesson:
-                    jp_number.value = ""
-                elif not jp_number.value.strip():
-                    jp_number.value = "1"
-                page.update()
+            def week_key(slot):
+                return slot.get("_draft_key") or f"slot-{slot['id']}"
 
-            slot_type.on_change = update_slot_type
-
-            schedule_preview = ft.Column(spacing=4)
-
-            def refresh_schedule_preview(_=None):
-                schedule_preview.controls.clear()
-                if not schedule_class.value:
-                    schedule_preview.controls.append(ft.Text("Pilih kelas terlebih dahulu."))
-                else:
-                    slots = load_data(
-                        f"/classes/{int(schedule_class.value)}/schedule-slots",
-                        {"day": schedule_day.value},
+            def render_week_grid():
+                week_grid.controls.clear()
+                for day in week_days:
+                    day_slots = sorted(
+                        [slot for slot in week_draft if slot["day_of_week"] == day],
+                        key=lambda slot: (slot["slot_order"], slot["start_time"]),
                     )
-                    type_names = {
-                        "LESSON": "Pelajaran",
-                        "ASSEMBLY": "Apel",
-                        "COCURRICULAR": "Kokurikuler",
-                        "BREAK": "Istirahat",
-                        "FREE": "Jam kosong",
-                        "SPECIAL_EVENT": "Acara khusus",
-                    }
-                    schedule_preview.controls.extend([
-                        ft.Text(
-                            f"Urutan {slot['slot_order']} • "
-                            f"{type_names.get(slot['slot_type'], slot['slot_type'])} • "
-                            f"{slot['start_time']}-{slot['end_time']}" +
-                            (f" • JP {slot['jp_number']}" if slot["jp_number"] else "")
+                    cards = []
+                    for slot in day_slots:
+                        description = (
+                            f"JP {slot['jp_number']}" if slot.get("jp_number")
+                            else slot["slot_type"].replace("_", " ").title()
                         )
-                        for slot in slots
-                    ] or [ft.Text("Belum ada slot pada hari ini.")])
+                        details = " • ".join(
+                            value for value in (
+                                slot.get("subject_name"),
+                                slot.get("teacher_name"),
+                            ) if value
+                        )
+                        label = (
+                            f"{description}\n{slot['start_time']}–{slot['end_time']}"
+                            + (f"\n{details}" if details else "")
+                        )
+                        is_selected = week_key(slot) == selected_week_key["value"]
+                        cards.append(ft.Button(
+                            label,
+                            width=190,
+                            on_click=lambda _, key=week_key(slot): select_week_slot(key),
+                            style=ft.ButtonStyle(
+                                bgcolor=ft.Colors.BLUE_100 if is_selected else ft.Colors.GREY_100,
+                                color=ft.Colors.BLUE_900 if is_selected else ft.Colors.GREY_900,
+                            ),
+                        ))
+                    if not cards:
+                        cards = [ft.Text("Belum ada slot", size=12, color=ft.Colors.GREY_500)]
+                    week_grid.controls.append(ft.Container(
+                        content=ft.Column(
+                            [ft.Text(week_day_names[day], weight=ft.FontWeight.BOLD), *cards],
+                            spacing=8,
+                        ),
+                        width=210,
+                        padding=12,
+                        bgcolor=ft.Colors.WHITE,
+                        border=ft.Border.all(1, ft.Colors.GREY_200),
+                        border_radius=12,
+                    ))
+                if not week_draft:
+                    week_status.value = "Belum ada slot dalam jadwal kelas ini."
+                elif week_dirty["value"]:
+                    week_status.value = (
+                        f"{len(week_draft)} slot dalam draft. Perubahan belum tersimpan."
+                    )
+                else:
+                    week_status.value = f"{len(week_draft)} slot tersimpan di database."
                 page.update()
 
-            def create_slot(_):
-                if not schedule_class.value:
-                    notify("Pilih kelas sebelum membuat jadwal.", True)
+            def select_week_slot(key):
+                selected_week_key["value"] = key
+                selected = next(
+                    (slot for slot in week_draft if week_key(slot) == key), None
+                )
+                if selected is None:
                     return
+                editor_day.value = selected["day_of_week"]
+                editor_order.value = str(selected["slot_order"])
+                editor_jp.value = str(selected.get("jp_number") or "")
+                editor_start.value = selected["start_time"]
+                editor_end.value = selected["end_time"]
+                editor_type.value = selected["slot_type"]
+                editor_subject.value = (
+                    str(selected["subject_id"]) if selected.get("subject_id") else ""
+                )
+                editor_teacher.value = (
+                    str(selected["teacher_id"]) if selected.get("teacher_id") else ""
+                )
+                update_week_editor_type()
+                render_week_grid()
 
-                create_slot_button.disabled = True
+            def update_week_editor_type(_=None):
+                is_lesson = editor_type.value == "LESSON"
+                editor_subject.disabled = not is_lesson
+                editor_teacher.disabled = not is_lesson
+                if not is_lesson:
+                    editor_subject.value = ""
+                    editor_teacher.value = ""
+                page.update()
+
+            editor_type.on_change = update_week_editor_type
+
+            def load_week_schedule(_=None):
+                requested_class = week_class.value
+                if week_dirty["value"]:
+                    if requested_class != loaded_week_class["value"]:
+                        week_class.value = loaded_week_class["value"]
+                        page.update()
+                        notify(
+                            "Kelas tidak diganti karena masih ada draft belum tersimpan. "
+                            "Simpan atau buang draft terlebih dahulu.",
+                            True,
+                        )
+                    else:
+                        notify(
+                            "Draft belum tersimpan. Simpan atau gunakan "
+                            "'Buang draft & muat ulang' untuk membuang perubahan.",
+                            True,
+                        )
+                    return
+                if not week_class.value:
+                    week_draft.clear()
+                    loaded_week_class["value"] = None
+                    render_week_grid()
+                    return
+                try:
+                    result = api.get(f"/classes/{int(week_class.value)}/schedule-week")
+                    week_draft.clear()
+                    for slot in result:
+                        item = dict(slot)
+                        item["_draft_key"] = f"slot-{slot['id']}"
+                        week_draft.append(item)
+                    selected_week_key["value"] = None
+                    loaded_week_class["value"] = str(week_class.value)
+                    week_dirty["value"] = False
+                    render_week_grid()
+                except Exception as error:
+                    notify(str(error), True)
+
+            def discard_week_draft_and_reload(_):
+                week_dirty["value"] = False
+                load_week_schedule()
+
+            def add_week_slot(_):
+                if not week_class.value:
+                    notify("Pilih kelas terlebih dahulu.", True)
+                    return
+                day = editor_day.value
+                same_day = [slot for slot in week_draft if slot["day_of_week"] == day]
+                suggestion = suggest_next_schedule_values(same_day)
+                new_week_key["value"] += 1
+                item = {
+                    "id": None,
+                    "_draft_key": f"new-{new_week_key['value']}",
+                    "day_of_week": day,
+                    "slot_order": suggestion["slot_order"],
+                    "jp_number": suggestion["jp_number"],
+                    "start_time": suggestion["start_time"],
+                    "end_time": suggestion["end_time"],
+                    "slot_type": default_schedule_slot_type(
+                        day, suggestion["jp_number"]
+                    ),
+                    "teacher_id": None,
+                    "teacher_name": None,
+                    "subject_id": None,
+                    "subject_name": None,
+                }
+                week_draft.append(item)
+                week_dirty["value"] = True
+                select_week_slot(week_key(item))
+
+            def apply_week_slot(_):
+                key = selected_week_key["value"]
+                selected = next(
+                    (slot for slot in week_draft if week_key(slot) == key), None
+                )
+                if selected is None:
+                    notify("Pilih slot pada grid atau buat slot baru.", True)
+                    return
+                original = dict(selected)
+                try:
+                    selected.update({
+                        "day_of_week": editor_day.value,
+                        "slot_order": int(editor_order.value),
+                        "jp_number": int(editor_jp.value) if editor_jp.value.strip() else None,
+                        "start_time": editor_start.value.strip(),
+                        "end_time": editor_end.value.strip(),
+                        "slot_type": editor_type.value,
+                        "subject_id": int(editor_subject.value) if editor_subject.value else None,
+                        "teacher_id": int(editor_teacher.value) if editor_teacher.value else None,
+                    })
+                    if selected["slot_type"] != "LESSON":
+                        selected["subject_id"] = None
+                        selected["teacher_id"] = None
+                    selected["subject_name"] = next(
+                        (item["name"] for item in subjects
+                         if item["id"] == selected["subject_id"]), None
+                    )
+                    selected["teacher_name"] = next(
+                        (item["full_name"] for item in teachers
+                         if item["id"] == selected["teacher_id"]), None
+                    )
+                    errors = validate_schedule_week_draft([
+                        item for item in week_draft
+                        if item is not selected
+                    ] + [selected])
+                    if errors:
+                        selected.clear()
+                        selected.update(original)
+                        notify(errors[0], True)
+                        return
+                    week_dirty["value"] = True
+                    render_week_grid()
+                    notify("Perubahan slot masuk ke draft. Tekan Simpan seluruh jadwal untuk menyimpan.")
+                except (TypeError, ValueError) as error:
+                    notify(f"Periksa nomor JP, urutan, dan waktu: {error}", True)
+
+            def remove_week_slot(_):
+                key = selected_week_key["value"]
+                selected = next(
+                    (slot for slot in week_draft if week_key(slot) == key), None
+                )
+                if selected is None:
+                    notify("Pilih slot yang akan dihapus.", True)
+                    return
+                week_draft.remove(selected)
+                selected_week_key["value"] = None
+                week_dirty["value"] = True
+                render_week_grid()
+
+            def copy_week_slot(_):
+                key = selected_week_key["value"]
+                selected = next(
+                    (slot for slot in week_draft if week_key(slot) == key), None
+                )
+                if selected is None:
+                    notify("Pilih slot yang akan disalin.", True)
+                    return
+                copied_week_slot["value"] = dict(selected)
+                notify("Slot disalin. Pilih hari tujuan lalu tekan Tempel slot.")
+
+            def paste_week_slot(_):
+                source = copied_week_slot["value"]
+                if source is None:
+                    notify("Belum ada slot yang disalin.", True)
+                    return
+                target_day = editor_day.value
+                same_day = [slot for slot in week_draft if slot["day_of_week"] == target_day]
+                suggestion = suggest_next_schedule_values(same_day)
+                new_week_key["value"] += 1
+                copied = dict(source)
+                copied.update({
+                    "id": None,
+                    "_draft_key": f"new-{new_week_key['value']}",
+                    "day_of_week": target_day,
+                    "slot_order": suggestion["slot_order"],
+                })
+                week_draft.append(copied)
+                errors = validate_schedule_week_draft(week_draft)
+                if errors:
+                    week_draft.remove(copied)
+                    notify("Slot tidak dapat ditempel: " + errors[0], True)
+                    return
+                week_dirty["value"] = True
+                select_week_slot(week_key(copied))
+                notify(f"Slot berhasil ditempel ke {week_day_names[target_day]} dalam draft.")
+
+            def duplicate_week_day(_):
+                source_day = editor_day.value
+                target_day = copy_target_day.value
+                if not target_day:
+                    notify("Pilih hari tujuan duplikasi.", True)
+                    return
+                if source_day == target_day:
+                    notify("Hari sumber dan tujuan harus berbeda.", True)
+                    return
+                source_slots = [
+                    slot for slot in week_draft if slot["day_of_week"] == source_day
+                ]
+                if not source_slots:
+                    notify("Hari sumber belum memiliki slot.", True)
+                    return
+                if any(slot["day_of_week"] == target_day for slot in week_draft):
+                    notify(
+                        "Hari tujuan sudah memiliki slot. Kosongkan dulu agar tidak tertimpa.",
+                        True,
+                    )
+                    return
+                clones = []
+                for source in source_slots:
+                    new_week_key["value"] += 1
+                    clone = dict(source)
+                    clone.update({
+                        "id": None,
+                        "_draft_key": f"new-{new_week_key['value']}",
+                        "day_of_week": target_day,
+                    })
+                    clones.append(clone)
+                week_draft.extend(clones)
+                errors = validate_schedule_week_draft(week_draft)
+                if errors:
+                    for clone in clones:
+                        week_draft.remove(clone)
+                    notify("Hari tidak dapat diduplikasi: " + errors[0], True)
+                    return
+                week_dirty["value"] = True
+                render_week_grid()
+                notify(
+                    f"{len(clones)} slot berhasil diduplikasi ke "
+                    f"{week_day_names[target_day]} dalam draft."
+                )
+
+            async def import_week_excel(_):
+                if not week_class.value:
+                    notify("Pilih kelas sebelum mengimpor Excel.", True)
+                    return
+                if week_dirty["value"]:
+                    notify(
+                        "Draft belum tersimpan. Simpan atau buang draft sebelum impor Excel.",
+                        True,
+                    )
+                    return
+                try:
+                    selected_files = await file_picker.pick_files(
+                        dialog_title="Pilih template jadwal JejakKBM",
+                        allowed_extensions=["xlsx"],
+                        allow_multiple=False,
+                        with_data=True,
+                    )
+                    if not selected_files:
+                        return
+                    selected_file = selected_files[0]
+                    content = selected_file.bytes
+                    if not content and selected_file.path:
+                        content = Path(selected_file.path).read_bytes()
+                    if not content:
+                        raise RuntimeError("Isi file Excel tidak dapat dibaca.")
+                    imported_slots = import_schedule_xlsx(
+                        content,
+                        int(week_class.value),
+                        subjects,
+                        teachers,
+                    )
+                    errors = validate_schedule_week_draft(imported_slots)
+                    if errors:
+                        raise RuntimeError("Jadwal Excel tidak valid: " + errors[0])
+                    week_draft.clear()
+                    week_draft.extend(imported_slots)
+                    selected_week_key["value"] = None
+                    week_dirty["value"] = True
+                    render_week_grid()
+                    notify(
+                        f"{len(imported_slots)} slot berhasil dimuat ke draft. "
+                        "Database belum berubah sampai tombol Simpan ditekan."
+                    )
+                except Exception as error:
+                    notify(str(error), True)
+
+            async def export_week_excel(_):
+                if not week_class.value:
+                    notify("Pilih kelas sebelum mengekspor Excel.", True)
+                    return
+                try:
+                    class_record = next(
+                        item for item in classes
+                        if item["id"] == int(week_class.value)
+                    )
+                    content = export_schedule_xlsx(
+                        class_record["id"],
+                        class_record["name"],
+                        week_draft,
+                        subjects,
+                        teachers,
+                    )
+                    saved_path = await file_picker.save_file(
+                        dialog_title="Ekspor jadwal mingguan",
+                        file_name=f"jadwal_{class_record['name'].replace(' ', '_')}.xlsx",
+                        allowed_extensions=["xlsx"],
+                        src_bytes=content,
+                    )
+                    if saved_path:
+                        notify(f"File jadwal berhasil disimpan: {saved_path}")
+                except Exception as error:
+                    notify(str(error), True)
+
+            def save_week_schedule(_):
+                if not week_class.value:
+                    notify("Pilih kelas terlebih dahulu.", True)
+                    return
+                errors = validate_schedule_week_draft(week_draft)
+                if errors:
+                    notify("Jadwal belum valid: " + errors[0], True)
+                    return
+                payload = {
+                    "slots": [
+                        {
+                            key: value for key, value in slot.items()
+                            if key in {
+                                "id", "day_of_week", "slot_order", "jp_number",
+                                "start_time", "end_time", "slot_type",
+                                "teacher_id", "subject_id",
+                            }
+                        }
+                        for slot in week_draft
+                    ]
+                }
+                save_week_button.disabled = True
                 page.update()
                 try:
-                    selected_type = slot_type.value
-                    jp_value = jp_number.value.strip()
-                    selected_day = schedule_day.value
-                    selected_order = int(slot_order.value)
-                    start_value = slot_start.value.strip()
-                    end_value = slot_end.value.strip()
-
-                    if selected_type == "LESSON" and not jp_value:
-                        raise RuntimeError("Slot pelajaran wajib memiliki nomor JP.")
-                    selected_jp = int(jp_value) if selected_type == "LESSON" else None
-
-                    existing_slots = api.get(
-                        f"/classes/{int(schedule_class.value)}/schedule-slots",
-                        {"day": selected_day},
+                    result = api.put(
+                        f"/classes/{int(week_class.value)}/schedule-week",
+                        payload,
                     )
-                    if any(item["slot_order"] == selected_order for item in existing_slots):
-                        raise RuntimeError(
-                            f"Urutan slot {selected_order} pada hari {selected_day} "
-                            "sudah digunakan. Periksa jadwal yang tampil sebelum mencoba lagi."
-                        )
-                    if selected_jp is not None and any(
-                        item["jp_number"] == selected_jp for item in existing_slots
-                    ):
-                        raise RuntimeError(
-                            f"JP {selected_jp} pada hari {selected_day} sudah ada. "
-                            "Nomor JP yang sama boleh digunakan pada hari lain."
-                        )
-                    if any(
-                        item["start_time"] < end_value
-                        and item["end_time"] > start_value
-                        for item in existing_slots
-                    ):
-                        raise RuntimeError(
-                            f"Waktu {start_value}-{end_value} bertabrakan dengan slot "
-                            f"lain pada hari {selected_day}."
-                        )
-
-                    result = api.post(
-                        f"/classes/{int(schedule_class.value)}/schedule-slots",
-                        {
-                            "day_of_week": selected_day,
-                            "slot_order": selected_order,
-                            "jp_number": selected_jp,
-                            "start_time": start_value,
-                            "end_time": end_value,
-                            "slot_type": selected_type,
-                        },
+                    notify(
+                        f"Jadwal tersimpan: {result['saved_slots']} slot, "
+                        f"{result['deleted_slots']} slot dihapus."
                     )
-                    notify(f"Slot jadwal dibuat. ID slot: {result['id']}")
-
-                    # Siapkan nomor berikutnya agar klik berikutnya tidak
-                    # mengirim ulang JP/urutan yang baru saja dibuat.
-                    updated_slots = [*existing_slots, result]
-                    suggestions = suggest_next_schedule_values(updated_slots)
-                    slot_order.value = str(suggestions["slot_order"])
-                    if selected_type == "LESSON":
-                        jp_number.value = str(suggestions["jp_number"])
-                    slot_start.value = suggestions["start_time"]
-                    slot_end.value = suggestions["end_time"]
-
-                    refresh_slot_options()
-                    refresh_schedule_preview()
+                    week_dirty["value"] = False
+                    load_week_schedule()
                 except Exception as error:
                     notify(str(error), True)
                 finally:
-                    create_slot_button.disabled = False
+                    save_week_button.disabled = False
                     page.update()
 
-            create_slot_button = button("Buat slot jadwal", create_slot, True)
-            section("Tambah slot jadwal", [
+            week_class.on_change = load_week_schedule
+            if week_class.value:
+                load_week_schedule()
+            save_week_button = button("Simpan seluruh jadwal", save_week_schedule, True)
+            section("Editor jadwal mingguan", [
                 ft.Text(
-                    "Nomor JP dan urutan slot hanya unik dalam kelas dan hari yang sama. "
-                    "JP 1 boleh ada pada Monday dan Tuesday. Hindari membuat ulang slot "
-                    "yang sudah muncul pada preview. Slot LESSON berdurasi 45 menit."
+                    "Pilih kelas, lalu pilih slot pada kolom hari untuk mengubahnya. "
+                    "Perubahan disimpan sebagai draft sampai seluruh jadwal divalidasi "
+                    "dan tombol Simpan seluruh jadwal ditekan."
                 ),
-                schedule_class, schedule_day, slot_type,
-                ft.Row([slot_order, jp_number], wrap=True),
-                ft.Row([slot_start, slot_end], wrap=True),
-                create_slot_button,
-            ])
-            section("Jadwal kelas yang dipilih", [
-                ft.Text(
-                    "Setelah login ulang, pilih kembali kelas dan hari untuk melihat jadwal. "
-                    "Pilihan filter kembali ke awal, tetapi data jadwal tetap tersimpan di database."
-                ),
-                schedule_preview,
-            ])
-
-            subjects = load_data("/subjects")
-            teachers = [u for u in users if u["role"] == "teacher"]
-            slot_to_assign = ft.Dropdown(label="Slot jadwal", width=responsive_width(320), options=[])
-            subject_to_assign = ft.Dropdown(
-                label="Mata pelajaran", width=responsive_width(320),
-                options=[
-                    ft.DropdownOption(key=str(s["id"]), text=s["name"])
-                    for s in subjects
-                ],
-            )
-            teacher_to_assign = ft.Dropdown(
-                label="Guru pengajar", width=responsive_width(320),
-                options=[
-                    ft.DropdownOption(key=str(t["id"]), text=t["full_name"])
-                    for t in teachers
-                ],
-            )
-
-            def refresh_slot_options(_=None):
-                if not schedule_class.value:
-                    slot_to_assign.options = []
-                    slot_to_assign.value = None
-                else:
-                    slots = load_data(
-                        f"/classes/{int(schedule_class.value)}/schedule-slots",
-                        {"day": schedule_day.value},
-                    )
-                    slot_to_assign.options = [
-                        ft.DropdownOption(
-                            key=str(slot["id"]),
-                            text=(
-                                f"JP {slot['jp_number']} • "
-                                f"{slot['start_time']}-{slot['end_time']} "
-                                f"(slot {slot['slot_order']})"
-                            ),
-                        )
-                        for slot in slots if slot["slot_type"] == "LESSON"
-                    ]
-                    slot_to_assign.value = None
-                page.update()
-
-            def refresh_schedule_controls(_=None):
-                if schedule_class.value:
-                    try:
-                        slots = api.get(
-                            f"/classes/{int(schedule_class.value)}/schedule-slots",
-                            {"day": schedule_day.value},
-                        )
-                        suggestions = suggest_next_schedule_values(slots)
-                        slot_order.value = str(suggestions["slot_order"])
-                        if slot_type.value == "LESSON":
-                            jp_number.value = str(suggestions["jp_number"])
-                        slot_start.value = suggestions["start_time"]
-                        slot_end.value = suggestions["end_time"]
-                    except Exception as error:
-                        notify(str(error), True)
-                        schedule_preview.controls = [
-                            ft.Text("Gagal memuat jadwal. Periksa koneksi lalu coba lagi.")
-                        ]
-                        page.update()
-                        return
-                refresh_schedule_preview()
-                refresh_slot_options()
-
-            schedule_class.on_change = refresh_schedule_controls
-            schedule_day.on_change = refresh_schedule_controls
-            refresh_schedule_controls()
-
-            def assign_subject(_):
-                try:
-                    if not slot_to_assign.value or not subject_to_assign.value:
-                        raise RuntimeError("Pilih slot dan mata pelajaran terlebih dahulu.")
-                    api.put(
-                        f"/schedule-slots/{int(slot_to_assign.value)}/subject/"
-                        f"{int(subject_to_assign.value)}"
-                    )
-                    notify("Mata pelajaran berhasil dipasang ke slot.")
-                except Exception as error:
-                    notify(str(error), True)
-
-            def assign_teacher(_):
-                try:
-                    if not slot_to_assign.value or not teacher_to_assign.value:
-                        raise RuntimeError("Pilih slot dan guru terlebih dahulu.")
-                    api.put(
-                        f"/schedule-slots/{int(slot_to_assign.value)}/teacher/"
-                        f"{int(teacher_to_assign.value)}"
-                    )
-                    notify("Guru berhasil dipasang ke slot.")
-                except Exception as error:
-                    notify(str(error), True)
-
-            section("Atur slot jadwal", [
-                ft.Text("Slot diambil otomatis dari kelas dan hari yang dipilih."),
-                slot_to_assign, subject_to_assign,
-                button("Pasang mata pelajaran", assign_subject),
-                teacher_to_assign, button("Pasang guru", assign_teacher),
+                week_class,
+                week_grid,
+                ft.Divider(color=ft.Colors.GREY_200),
+                ft.Text("Editor slot terpilih", weight=ft.FontWeight.BOLD),
+                editor_fields,
+                ft.Row([
+                    button("Slot baru", add_week_slot),
+                    button("Terapkan ke draft", apply_week_slot),
+                    button("Hapus dari draft", remove_week_slot),
+                    button("Salin slot", copy_week_slot),
+                    button("Tempel slot", paste_week_slot),
+                ], wrap=True),
+                ft.Row([
+                    copy_target_day,
+                    button("Duplikasi hari", duplicate_week_day),
+                    button("Muat ulang", load_week_schedule),
+                    button("Buang draft & muat ulang", discard_week_draft_and_reload),
+                    save_week_button,
+                ], wrap=True),
+                ft.Row([
+                    button("Impor Excel ke draft", import_week_excel),
+                    button("Ekspor draft ke Excel", export_week_excel),
+                ], wrap=True),
+                week_status,
             ])
 
             teachers = [u for u in users if u["role"] == "teacher"]
@@ -1066,6 +1468,27 @@ def main(page: ft.Page):
                 item for item in all_journals
                 if item["officer_user_id"] == user["id"]
             ]
+            section("Ringkasan tugas", [
+                ft.Row(
+                    [
+                        metric_card("Total jurnal", len(journals)),
+                        metric_card(
+                            "Draft",
+                            sum(item["status"] == "DRAFT" for item in journals),
+                        ),
+                        metric_card(
+                            "Sudah dikirim",
+                            sum(item["status"] != "DRAFT" for item in journals),
+                        ),
+                    ],
+                    wrap=True,
+                    spacing=12,
+                ),
+                ft.Text(
+                    "Pantau jurnal yang sudah dibuat dan kirim jurnal berstatus Draft setelah seluruh data lengkap.",
+                    color=ft.Colors.GREY_700,
+                ),
+            ])
             journal_date = field("Tanggal jurnal", str(date.today()))
             class_choice = ft.Dropdown(
                 label="Kelas yang ditugaskan", width=responsive_width(320), options=[],
@@ -1131,12 +1554,23 @@ def main(page: ft.Page):
                     (c["name"] for c in classes if c["id"] == journal["class_id"]),
                     f"Kelas {journal['class_id']}",
                 )
-                journal_rows.append(
+                journal_card_controls = [
+                    ft.Row(
+                        [
+                            ft.Text(
+                                f"{class_label} • {journal['journal_date']}",
+                                weight=ft.FontWeight.BOLD,
+                            ),
+                            ft.Chip(label=ft.Text(journal["status"])),
+                        ],
+                        wrap=True,
+                    ),
                     ft.Text(
-                        f"Jurnal #{journal['id']} • {class_label} • "
-                        f"{journal['journal_date']} • {journal['status']}"
-                    )
-                )
+                        f"Nomor jurnal: #{journal['id']}",
+                        size=12,
+                        color=ft.Colors.GREY_600,
+                    ),
+                ]
                 journal_detail = ft.Column(spacing=4)
 
                 def show_officer_journal_detail(
@@ -1170,10 +1604,10 @@ def main(page: ft.Page):
                     except Exception as error:
                         notify(str(error), True)
 
-                journal_rows.append(
-                    button("Lihat ringkasan jurnal", show_officer_journal_detail)
-                )
-                journal_rows.append(journal_detail)
+                journal_card_controls.extend([
+                    button("Lihat ringkasan jurnal", show_officer_journal_detail),
+                    journal_detail,
+                ])
                 if journal["officer_user_id"] == user["id"] and journal["status"] == "DRAFT":
                     def submit_journal(_, journal_id=journal["id"]):
                         try:
@@ -1184,7 +1618,18 @@ def main(page: ft.Page):
                             show_home(user)
                         except Exception as error:
                             notify(str(error), True)
-                    journal_rows.append(button(f"Kirim jurnal #{journal['id']}", submit_journal))
+                    journal_card_controls.append(
+                        button(f"Kirim jurnal #{journal['id']}", submit_journal, True)
+                    )
+                journal_rows.append(
+                    ft.Container(
+                        content=ft.Column(journal_card_controls, spacing=10),
+                        padding=16,
+                        bgcolor=ft.Colors.GREY_50,
+                        border=ft.Border.all(1, ft.Colors.GREY_200),
+                        border_radius=12,
+                    )
+                )
             section("Daftar jurnal", journal_rows or [ft.Text("Belum ada jurnal.")])
 
             notifications = load_data("/notifications", {"user_id": user["id"]})
@@ -1332,26 +1777,65 @@ def main(page: ft.Page):
                 current_slot_data["slot"] = current
                 if current:
                     current_schedule_area.controls.append(
-                        ft.Text(
-                            f"SEDANG BERLANGSUNG • JP {current['jp_number']} • "
-                            f"{current['class_name']} • {current['subject_name'] or 'Mapel belum diatur'}",
-                            weight=ft.FontWeight.BOLD,
-                        )
-                    )
-                    current_schedule_area.controls.append(
-                        ft.Text(
-                            f"{current['start_time']}-{current['end_time']} • "
-                            f"Jurnal: {current['journal_status']}"
+                        ft.Container(
+                            content=ft.Column(
+                                [
+                                    ft.Text(
+                                        f"SEDANG BERLANGSUNG • JP {current['jp_number']}",
+                                        size=13,
+                                        weight=ft.FontWeight.BOLD,
+                                        color=ft.Colors.BLUE_800,
+                                    ),
+                                    ft.Text(
+                                        current["class_name"],
+                                        size=22,
+                                        weight=ft.FontWeight.BOLD,
+                                    ),
+                                    ft.Text(
+                                        current["subject_name"] or "Mapel belum diatur",
+                                        color=ft.Colors.GREY_700,
+                                    ),
+                                    ft.Row(
+                                        [
+                                            metric_card(
+                                                "Waktu",
+                                                f"{current['start_time']}-{current['end_time']}",
+                                            ),
+                                            metric_card(
+                                                "Status jurnal",
+                                                current["journal_status"],
+                                            ),
+                                        ],
+                                        wrap=True,
+                                        spacing=10,
+                                    ),
+                                ],
+                                spacing=8,
+                            ),
+                            padding=18,
+                            bgcolor=ft.Colors.BLUE_50,
+                            border=ft.Border.all(1, ft.Colors.BLUE_100),
+                            border_radius=14,
                         )
                     )
                 else:
                     current_schedule_area.controls.append(
-                        ft.Text("Tidak ada JP yang sedang berlangsung pada jadwal Anda.")
+                        ft.Container(
+                            content=ft.Text(
+                                "Tidak ada JP yang sedang berlangsung pada jadwal Anda.",
+                                color=ft.Colors.GREY_700,
+                            ),
+                            padding=16,
+                            bgcolor=ft.Colors.GREY_100,
+                            border_radius=12,
+                        )
                     )
                 current_schedule_area.controls.append(
                     ft.Text(
                         f"Waktu server: {result['current_date']} "
-                        f"{result['current_time']} WIB"
+                        f"{result['current_time']} WIB",
+                        size=12,
+                        color=ft.Colors.GREY_600,
                     )
                 )
                 for item in result.get("today_slots", []):
@@ -1361,10 +1845,40 @@ def main(page: ft.Page):
                         "FINISHED": "SELESAI",
                     }.get(item["state"], item["state"])
                     current_schedule_area.controls.append(
-                        ft.Text(
-                            f"{state_label} • {item['start_time']}-{item['end_time']} • "
-                            f"JP {item['jp_number'] or '-'} • {item['class_name']} • "
-                            f"{item['subject_name'] or 'Mapel belum diatur'}"
+                        ft.Container(
+                            content=ft.Row(
+                                [
+                                    ft.Text(
+                                        f"{item['start_time']}-{item['end_time']}",
+                                        weight=ft.FontWeight.BOLD,
+                                    ),
+                                    ft.Column(
+                                        [
+                                            ft.Text(
+                                                f"JP {item['jp_number'] or '-'} • {item['class_name']}",
+                                                weight=ft.FontWeight.BOLD,
+                                            ),
+                                            ft.Text(
+                                                item["subject_name"] or "Mapel belum diatur",
+                                                size=12,
+                                                color=ft.Colors.GREY_700,
+                                            ),
+                                        ],
+                                        spacing=2,
+                                        expand=True,
+                                    ),
+                                    ft.Text(state_label, size=11),
+                                ],
+                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                wrap=True,
+                            ),
+                            padding=12,
+                            bgcolor=(
+                                ft.Colors.BLUE_50
+                                if item["state"] == "CURRENT"
+                                else ft.Colors.GREY_50
+                            ),
+                            border_radius=10,
                         )
                     )
                 schedule_refresh_status.value = (
@@ -1461,13 +1975,23 @@ def main(page: ft.Page):
                     (c["name"] for c in classes if c["id"] == journal["class_id"]),
                     f"Kelas {journal['class_id']}",
                 )
-                review_controls.append(
+                review_card_controls = [
+                    ft.Row(
+                        [
+                            ft.Text(
+                                f"{class_label} • {journal['journal_date']}",
+                                weight=ft.FontWeight.BOLD,
+                            ),
+                            ft.Chip(label=ft.Text(journal["status"])),
+                        ],
+                        wrap=True,
+                    ),
                     ft.Text(
-                        f"Jurnal #{journal['id']} • {class_label} • "
-                        f"{journal['journal_date']} • {journal['status']}",
-                        weight=ft.FontWeight.BOLD,
-                    )
-                )
+                        f"Nomor jurnal: #{journal['id']}",
+                        size=12,
+                        color=ft.Colors.GREY_600,
+                    ),
+                ]
                 detail_area = ft.Column(spacing=4)
 
                 def show_journal_detail(
@@ -1512,10 +2036,10 @@ def main(page: ft.Page):
                     except Exception as error:
                         notify(str(error), True)
 
-                review_controls.append(
-                    button("Lihat detail jurnal", show_journal_detail)
-                )
-                review_controls.append(detail_area)
+                review_card_controls.extend([
+                    button("Lihat detail jurnal", show_journal_detail),
+                    detail_area,
+                ])
                 note = field(f"Catatan jurnal #{journal['id']}", width=600)
 
                 def review(_, journal_id=journal["id"], decision="APPROVE", note_field=note):
@@ -1530,14 +2054,26 @@ def main(page: ft.Page):
                     except Exception as error:
                         notify(str(error), True)
 
-                review_controls.extend([
+                review_card_controls.extend([
                     note,
-                    ft.Row([
-                        button("Setujui", lambda e, j=journal["id"], n=note: review(e, j, "APPROVE", n), True),
-                        button("Minta revisi", lambda e, j=journal["id"], n=note: review(e, j, "REQUEST_REVISION", n)),
-                        button("Tolak", lambda e, j=journal["id"], n=note: review(e, j, "REJECT", n)),
-                    ])
+                    ft.Row(
+                        [
+                            button("Setujui", lambda e, j=journal["id"], n=note: review(e, j, "APPROVE", n), True),
+                            button("Minta revisi", lambda e, j=journal["id"], n=note: review(e, j, "REQUEST_REVISION", n)),
+                            button("Tolak", lambda e, j=journal["id"], n=note: review(e, j, "REJECT", n)),
+                        ],
+                        wrap=True,
+                    ),
                 ])
+                review_controls.append(
+                    ft.Container(
+                        content=ft.Column(review_card_controls, spacing=10),
+                        padding=16,
+                        bgcolor=ft.Colors.GREY_50,
+                        border=ft.Border.all(1, ft.Colors.GREY_200),
+                        border_radius=12,
+                    )
+                )
             section("Antrean pemeriksaan guru piket", review_controls or [
                 ft.Text(
                     "Tidak ada jurnal yang menunggu pemeriksaan."
@@ -1831,7 +2367,64 @@ def main(page: ft.Page):
                     section_selector.value = str(index)
                 page.update()
 
+            admin_groups = {
+                "Ringkasan hari ini": "Ringkasan",
+                "Data pengguna": "Pengguna",
+                "Tambah akun admin": "Pengguna",
+                "Buat akun guru dan kode guru": "Pengguna",
+                "Daftar dan pengelolaan akun": "Pengguna",
+                "Kelas dan akun petugas kelas": "Data master",
+                "Daftar kelas": "Data master",
+                "Pengelolaan mata pelajaran": "Data master",
+                "Editor jadwal mingguan": "Jadwal",
+                "Penugasan guru piket": "Jadwal",
+                "Rekap absensi per nomor absen": "Laporan",
+                "Rekap pelaksanaan KBM": "Laporan",
+            }
+            officer_groups = {
+                "Ringkasan tugas": "Ringkasan",
+                "Buat jurnal harian": "Jurnal",
+                "Daftar jurnal": "Jurnal",
+                "Notifikasi": "Pemberitahuan",
+            }
+            teacher_groups = {
+                "Jadwal mengajar hari ini": "Kegiatan mengajar",
+                "Isi sesi pembelajaran": "Kegiatan mengajar",
+                "Input absensi siswa": "Kegiatan mengajar",
+                "Antrean pemeriksaan guru piket": "Pemeriksaan jurnal",
+                "Notifikasi": "Pemberitahuan",
+            }
+            group_map = {
+                "admin": admin_groups,
+                "class_officer": officer_groups,
+                "teacher": teacher_groups,
+            }.get(role, {})
+            sidebar_controls = [
+                ft.Text(
+                    "MENU UTAMA",
+                    size=11,
+                    weight=ft.FontWeight.BOLD,
+                    color=ft.Colors.GREY_600,
+                )
+            ]
+            previous_group = None
+
             for index, (title, _) in enumerate(sections):
+                group_name = group_map.get(title, "Lainnya")
+                if group_name != previous_group:
+                    sidebar_controls.append(
+                        ft.Container(
+                            content=ft.Text(
+                                group_name.upper(),
+                                size=10,
+                                weight=ft.FontWeight.BOLD,
+                                color=ft.Colors.BLUE_800,
+                            ),
+                            padding=ft.Padding.only(left=8, top=10, bottom=2),
+                        )
+                    )
+                    previous_group = group_name
+
                 nav_button = ft.Button(
                     title,
                     width=210,
@@ -1850,10 +2443,11 @@ def main(page: ft.Page):
                     ),
                 )
                 navigation_buttons.append(nav_button)
+                sidebar_controls.append(nav_button)
 
             page.add(header, ft.Divider(color=ft.Colors.GREY_200))
 
-            if page.width and page.width < 720:
+            if (page.width or 1024) < 720:
                 section_selector = ft.Dropdown(
                     label="Pilih halaman",
                     value="0",
@@ -1866,13 +2460,29 @@ def main(page: ft.Page):
                 )
                 page.add(section_selector, content_area)
             else:
-                navigation = ft.Row(
-                    controls=navigation_buttons,
-                    spacing=8,
-                    wrap=True,
-                    scroll=ft.ScrollMode.AUTO,
+                sidebar = ft.Container(
+                    content=ft.Column(
+                        sidebar_controls,
+                        spacing=7,
+                        scroll=ft.ScrollMode.AUTO,
+                    ),
+                    width=230,
+                    padding=12,
+                    bgcolor=ft.Colors.WHITE,
+                    border=ft.Border.all(1, ft.Colors.GREY_200),
+                    border_radius=16,
                 )
-                page.add(navigation, content_area)
+                page.add(
+                    ft.Row(
+                        [
+                            sidebar,
+                            ft.Container(content=content_area, expand=True),
+                        ],
+                        spacing=18,
+                        vertical_alignment=ft.CrossAxisAlignment.START,
+                        expand=True,
+                    )
+                )
 
         page.update()
 

@@ -25,7 +25,7 @@ class ApiClient:
             )
         except httpx.RequestError as error:
             raise RuntimeError(
-                "Backend belum berjalan. Jalankan FastAPI di port 8000 terlebih dahulu."
+                "Tidak dapat terhubung ke backend. Pastikan backend berjalan dan alamat API sesuai konfigurasi aplikasi."
             ) from error
 
         if response.status_code >= 400:
@@ -53,7 +53,7 @@ class ApiClient:
             )
         except httpx.RequestError as error:
             raise RuntimeError(
-                "Backend belum berjalan. Jalankan FastAPI di port 8000 terlebih dahulu."
+                "Tidak dapat terhubung ke backend. Pastikan backend berjalan dan alamat API sesuai konfigurasi aplikasi."
             ) from error
         if response.status_code >= 400:
             try:

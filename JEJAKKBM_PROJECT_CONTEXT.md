@@ -1270,3 +1270,183 @@ diuji.
 - Track D3: rapikan halaman role satu per satu, dimulai dari alur utama dan dashboard; lanjutkan editor jadwal bergaya spreadsheet setelah fondasi UI stabil.
 - Track D4/D5: regression UI dan evaluasi nyata sebelum mengunci Flet sebagai pilihan akhir.
 - Track D6: siapkan konfigurasi backend/API untuk LAN/hosted, lalu uji build APK Android dan EXE Windows.
+
+## Track D3 � Penyempurnaan dashboard role (2026-11-29)
+
+Perubahan pada frontend:
+- Menambahkan helper metric_card() untuk kartu angka ringkas yang dipakai lintas role.
+- Dashboard admin kini menampilkan kartu Total kelas, Jurnal tercatat, Sudah dikirim, dan Belum membuat.
+- Status jurnal admin dipisahkan menjadi Draft, Menunggu/revisi, Disetujui, dan Ditolak; daftar kelas yang belum membuat jurnal ditampilkan secara eksplisit.
+- Navigasi desktop kembali memakai sidebar vertikal; layar kecil memakai dropdown pemilih halaman.
+- Dashboard petugas kelas menampilkan total jurnal, draft, dan jurnal yang sudah dikirim.
+- Tampilan jadwal guru diperjelas: JP aktif mendapat kartu sorotan, sedangkan slot hari ini ditampilkan sebagai baris jadwal terpisah.
+- Tidak ada dependency baru dan tidak ada perubahan endpoint/backend/database.
+
+Pengujian:
+- Ditambahkan test frontend admin untuk metrik dashboard dan navigasi antarbagian.
+- Test harness diarahkan ke bagian terkait sebelum menguji alur petugas kelas dan guru karena navigasi hanya menampilkan satu bagian pada satu waktu.
+- pytest -q: 151 passed, 1 deprecation warning Starlette/AnyIO.
+- compileall -q backend frontend: lulus.
+- git diff --check: lulus; hanya peringatan konversi line ending.
+- Git status terakhir menunjukkan perubahan pada frontend/app.py dan backend/tests/test_frontend_startup.py.
+- Tidak ada commit/push. Tidak ada database yang diubah. Belum dilakukan uji visual manual di browser/Android.
+
+Berikutnya:
+- Lanjutkan penyusunan halaman admin yang padat menjadi kelompok yang lebih terarah, lalu perbaiki tampilan review guru piket dan daftar jurnal petugas kelas.
+- Setelah itu masuk ke editor jadwal mingguan berbentuk grid seperti spreadsheet, dengan validasi bentrok sebelum penyimpanan.
+- Build APK/EXE tetap menunggu keputusan dan pengujian arsitektur backend/API lintas perangkat.
+
+### Track D3 lanjutan � Kartu jurnal dan antrean review (2026-11-29)
+
+- Daftar jurnal petugas kelas kini menampilkan setiap jurnal dalam kartu terpisah berisi kelas, tanggal, status, nomor jurnal, tombol detail, dan tombol kirim untuk jurnal DRAFT.
+- Antrean pemeriksaan guru piket kini memakai kartu per jurnal, menampilkan kelas, tanggal, status, nomor jurnal, tombol detail, kolom catatan, dan aksi Setujui/Minta revisi/Tolak.
+- Tombol aksi dan endpoint tetap sama; perubahan hanya pada komposisi kontrol UI.
+- Verifikasi setelah perubahan lanjutan: `pytest -q` menghasilkan 151 passed, 1 deprecation warning; `compileall` lulus; `git diff --check` lulus.
+- Git status: JEJAKKBM_PROJECT_CONTEXT.md, backend/tests/test_frontend_startup.py, frontend/app.py berubah. Tidak ada commit/push.
+- Belum ada uji visual live browser atau Android. Selanjutnya rapikan pengelompokan menu admin dan mulai rancangan grid jadwal mingguan.
+
+## Track D4 — Pengelompokan navigasi (2026-11-29)
+
+Perubahan:
+- Sidebar desktop kini mengelompokkan menu admin ke Ringkasan, Pengguna, Data master, Jadwal, dan Laporan.
+- Menu petugas kelas dikelompokkan menjadi Ringkasan, Jurnal, dan Pemberitahuan.
+- Menu guru dikelompokkan menjadi Kegiatan mengajar, Pemeriksaan jurnal, dan Pemberitahuan.
+- Tombol navigasi dan mekanisme pemilihan halaman tetap sama; grouping hanya menambah heading kategori.
+- Tampilan mobile tetap memakai dropdown daftar halaman agar tidak mengambil terlalu banyak ruang layar.
+- Tidak ada perubahan backend, API, skema database, atau dependency.
+
+Verifikasi:
+- Test frontend admin ditambah assertion untuk heading kategori.
+- pytest -q: 151 passed, 1 deprecation warning Starlette/AnyIO.
+- compileall -q backend frontend: lulus.
+- git diff --check: awalnya menemukan satu baris kosong tambahan di EOF dokumen konteks; dinormalisasi sebelum pemeriksaan ulang.
+- Tidak ada commit/push, dan database aktif tidak disentuh.
+- Belum dilakukan pemeriksaan visual langsung di browser atau Android.
+
+Berikutnya:
+- Mulai rancangan editor jadwal mingguan berbentuk grid spreadsheet.
+- Sebelum implementasi, pastikan kontrak API untuk daftar slot, perubahan slot, assignment mapel/guru, serta validasi konflik; utamakan penyimpanan yang tidak meninggalkan perubahan parsial.
+- Setelah editor jadwal selesai, lanjutkan uji visual lintas ukuran layar dan konfigurasi backend/API lintas perangkat sebelum build APK/EXE.
+
+## Track D5 — Editor jadwal mingguan (2026-11-29)
+
+Implementasi awal editor jadwal spreadsheet:
+
+- Backend menambahkan `GET /classes/{class_id}/schedule-week` untuk memuat slot satu minggu beserta ID/nama mapel dan guru.
+- Backend menambahkan `PUT /classes/{class_id}/schedule-week` untuk menyimpan seluruh jadwal kelas dalam satu transaksi SQLAlchemy.
+- Schema `ScheduleWeekUpdate` menerima slot existing (dengan ID) dan slot baru (tanpa ID), termasuk assignment guru dan mapel.
+- Validasi backend mencakup ID slot harus milik kelas, ID tidak boleh duplikat, urutan slot dan nomor JP unik per hari, waktu tidak overlap, guru harus akun guru aktif, mapel harus ada, serta guru/mapel hanya boleh pada slot LESSON.
+- Penyimpanan memakai satu commit. Slot yang sudah dirujuk jurnal tidak boleh diubah atau dihapus lewat bulk editor agar riwayat tetap konsisten. Slot yang dihapus dari draft juga dibersihkan assignment-nya.
+- Endpoint GET memuat assignment secara batch, bukan query terpisah untuk setiap slot.
+- Frontend menampilkan grid horizontal Senin–Sabtu. Slot dapat dipilih, dibuat, diedit, atau dihapus dari draft. Perubahan baru masuk database setelah validasi dan tombol Simpan seluruh jadwal.
+- Tersedia salin/tempel slot ke hari lain dan duplikasi seluruh isi hari ke hari tujuan yang masih kosong.
+- Modul `frontend/schedule_excel.py` menyediakan ekspor dan impor XLSX. Template membawa metadata ID kelas dan ID slot; mapel dipetakan lewat nama mapel, guru lewat username. Impor hanya mengubah draft, bukan database.
+- Kontrol pembuatan slot dan assignment manual lama masih dipertahankan selama transisi; editor mingguan menjadi jalur utama yang baru.
+
+Pengujian:
+- Ditambahkan API tests untuk penyimpanan slot dan assignment, konflik overlap yang tidak mengubah data lama, duplikasi JP, dan perlindungan slot yang telah digunakan jurnal.
+- Ditambahkan frontend tests untuk validator, penyimpanan draft, salin/tempel slot, dan duplikasi hari.
+- Ditambahkan round-trip XLSX dan validasi ID kelas saat impor.
+- `pytest -q`: 161 passed, 1 deprecation warning Starlette/AnyIO.
+- `compileall -q backend frontend`: lulus.
+- `git diff --check`: lulus; Git hanya memberi peringatan normalisasi line ending LF/CRLF.
+- Tidak ada database aktif yang disentuh, tidak ada migration, tidak ada dependency baru, dan tidak ada commit/push.
+- Belum dilakukan uji visual langsung di browser, Windows GUI, atau Android.
+
+Batasan dan pekerjaan lanjutan:
+- Impor Excel mengharapkan template ekspor JejakKBM dan kelas yang dipilih harus sama dengan metadata ID kelas di file.
+- Duplikasi hari hanya menerima hari tujuan yang masih kosong; ini mencegah overwrite data yang sudah ada.
+- File picker impor/ekspor XLSX belum diuji langsung pada browser/Windows/Android; baru fungsi konversi XLSX dan callback UI non-file diuji.
+- Aturan khusus Senin (Apel), Jumat (Kokurikuler), serta jam istirahat belum dipaksakan oleh editor; perlu diputuskan/diterapkan konsisten pada schedule engine, bukan hanya UI.
+- Berikutnya: uji visual dan manual file picker, periksa aturan hari khusus dan jam istirahat, lalu evaluasi apakah form slot satu-per-satu lama masih perlu dipertahankan atau bisa dipensiunkan setelah editor stabil.
+
+## Track D5.1 — Aturan hari khusus dan konsolidasi editor (2026-11-29)
+
+Perbaikan setelah audit editor mingguan:
+
+- Validasi schema bulk jadwal sekarang menolak Senin JP 1 kecuali bertipe `ASSEMBLY` dengan waktu tepat 07:00–07:45.
+- Jumat JP 1 dan JP 2, jika slotnya ada, wajib bertipe `COCURRICULAR`.
+- Aturan yang sama diterapkan pada validator draft frontend agar kesalahan terlihat sebelum request dikirim.
+- Slot baru otomatis memilih tipe `ASSEMBLY` untuk Senin JP 1, `COCURRICULAR` untuk Jumat JP 1–2, dan `LESSON` untuk JP reguler lainnya.
+- Validator frontend sekarang memeriksa format jam HH:MM dan rentang jam 00:00–23:59 sebelum membandingkan bentrokan/durasi.
+- Impor Excel menandai draft sebagai belum tersimpan.
+- Reload, pergantian kelas, dan impor Excel sekarang diblokir jika draft masih dirty agar perubahan tidak hilang tanpa sengaja. Ada aksi eksplisit `Buang draft & muat ulang` untuk membuang draft.
+- UI pembuatan slot satu-per-satu dan assignment mapel/guru yang lama dihapus dari navigasi admin. Editor mingguan menjadi satu jalur pengelolaan jadwal di UI; endpoint lama tetap dipertahankan untuk kompatibilitas API.
+- Tes yang sebelumnya memakai Monday JP 1 sebagai pelajaran reguler disesuaikan ke hari biasa atau aturan Apel. Ditambahkan regression tests untuk aturan Senin/Jumat, tipe slot default, format waktu invalid, dan perlindungan draft dari reload tak sengaja.
+
+Verifikasi akhir:
+- `pytest -q`: **166 passed**, 1 deprecation warning Starlette/AnyIO.
+- `compileall -q backend frontend`: lulus.
+- `git diff --check`: lulus. Git hanya menampilkan peringatan normalisasi line ending LF/CRLF.
+- Tidak ada perubahan database aktif, tidak ada migration, tidak ada dependency baru, dan tidak ada commit/push.
+- Belum dilakukan uji visual langsung, uji native FilePicker impor/ekspor, atau build APK/EXE.
+
+Catatan aturan yang belum diputuskan:
+- Jam istirahat 10:00–10:15 dan 12:00–12:30 belum dipaksakan berdasarkan hari karena penerapannya pada Jumat/hari khusus belum dikonfirmasi.
+- Validasi khusus Apel/Kokurikuler saat ini diterapkan pada endpoint bulk editor `PUT /classes/{class_id}/schedule-week`. Endpoint legacy per-slot masih ada untuk kompatibilitas dan tidak lagi ditampilkan di UI.
+- Jadwal parsial tetap diizinkan: validator mengatur tipe/waktu untuk slot khusus yang dimasukkan, tetapi tidak memaksa admin membuat seluruh slot JP 1 dan JP 2 ketika mengisi jadwal bertahap.
+
+Berikutnya:
+- Uji langsung tampilan editor dan native file picker pada Windows, lalu uji layout ukuran HP.
+- Setelah itu lanjutkan keputusan backend deployment/API URL lintas perangkat sebelum build APK/EXE.
+
+
+## Track E1 — Windows EXE MVP build and smoke test (2026-11-29)
+
+Fokus tahap ini adalah membuat build Windows yang bisa dijalankan untuk pengujian awal sebelum pekerjaan APK.
+
+Implementasi/konfigurasi:
+- Menambahkan entry point `desktop_runtime.py`: menyiapkan data pengguna, secret, database, menjalankan FastAPI pada loopback dengan port otomatis, lalu membuka GUI Flet native.
+- Data runtime disimpan di `%LOCALAPPDATA%\\JejakKBM` (database, secret, launcher.log). Database proyek lama hanya disalin jika database tujuan belum ada; database sumber tidak dihapus.
+- Menambahkan script `build_windows.ps1` untuk build Flet/PyInstaller mode `onedir`; seluruh folder `dist\\JejakKBM` wajib dipertahankan saat distribusi.
+- Menambahkan PyInstaller ke `requirements-dev.txt`, mengabaikan artifact build di Git, dan mendokumentasikan cara build di README.
+- Memperbaiki pencarian database lama saat frozen executable karena lokasi `__file__` berpindah ke folder runtime.
+- Mematikan konfigurasi logging console bawaan Uvicorn (`log_config=None`) karena EXE windowed tidak memiliki stdout/stderr console.
+
+Verifikasi:
+- Automated tests terbaru: **171 passed, 1 deprecation warning** dari Starlette/AnyIO.
+- `compileall -q backend frontend desktop_runtime.py`: lulus.
+- `git diff --check`: exit code 0. Git hanya memberi warning normalisasi line ending LF/CRLF.
+- Build ulang melalui `powershell -NoProfile -ExecutionPolicy Bypass -File .\\build_windows.ps1`: **berhasil**, PyInstaller menyelesaikan Analysis, PYZ, PKG, EXE, dan COLLECT.
+- PyInstaller memperingatkan beberapa modul opsional/platform yang tidak terpasang (contoh driver database non-SQLite, trio, uvloop, modul Unix); tidak ada indikasi modul inti aplikasi hilang dari hasil warning. Runtime smoke test membuktikan FastAPI, SQLAlchemy, SQLite, HTTPX, Flet dapat diimpor dan berjalan.
+- EXE final: `dist\\JejakKBM\\JejakKBM.exe`, versi produk 0.1.0, ukuran 18,165,773 byte, build 29 Nov 2026 18:38:29 WIB.
+- Smoke test final memakai direktori `LOCALAPPDATA` sementara: proses launcher tetap hidup, DB/secret/log terbentuk, endpoint `/health` menjawab HTTP 200, dan proses Flet native membuat window dengan judul `JejakKBM` serta window handle valid.
+- Log menunjukkan `Flet app has started` dan `App session started`. Proses GUI uji ditutup setelah pemeriksaan; tidak ada proses Flet JejakKBM tertinggal.
+- Database proyek asli tidak disentuh. Tidak ada commit/push.
+
+Batas verifikasi:
+- Screenshot native window berhasil diperiksa: layar login JejakKBM benar-benar dirender, judul jendela benar, dan form menampilkan login serta setup administrator pertama. Ukuran jendela smoke test 1280x720; halaman mengaktifkan scroll AUTO sehingga bagian setup yang berada di bawah fold dapat digulir.
+- Belum dilakukan interaksi klik login/bootstrap end-to-end atau pengujian seluruh halaman/role secara visual.
+- Belum diuji alur aplikasi memakai data sekolah sungguhan. Smoke test memakai database sementara yang kosong.
+- APK belum dikerjakan; perlu desain alamat backend lintas perangkat dan strategi deployment sebelum APK dapat terhubung ke server.
+
+Status:
+- **EXE MVP tersedia untuk pengujian awal** di `dist\\JejakKBM\\JejakKBM.exe`.
+- Saat menjalankan atau membagikan aplikasi, gunakan seluruh folder `dist\\JejakKBM`, bukan hanya file EXE.
+- Berikutnya: user melakukan uji alur utama dan melaporkan bug; setelah feedback EXE ditangani, baru lanjut rancangan/build APK.
+
+
+## Track E2 — EXE connection guidance audit and rebuild (2026-11-29)
+
+Audit lanjutan sebelum user testing:
+
+- Menemukan pesan koneksi di frontend/api.py yang masih menyebut backend harus aktif pada port 8000. Ini tidak sesuai dengan EXE, karena launcher memilih port loopback secara otomatis.
+- Memperbaiki kedua pesan error koneksi agar tidak mengasumsikan nomor port.
+- Mengubah petunjuk layar login agar pengguna Windows diarahkan memeriksa launcher.log di %LOCALAPPDATA%\\JejakKBM jika koneksi gagal.
+- Tidak ada perubahan fitur, skema database, atau data aplikasi.
+
+Verifikasi:
+- pytest -q: 171 passed, 1 deprecation warning Starlette/AnyIO.
+- compileall -q backend frontend desktop_runtime.py: lulus.
+- git diff --check: exit code 0; hanya warning normalisasi line ending.
+- Build ulang build_windows.ps1: berhasil, exit code 0.
+- EXE hasil rebuild: dist\\JejakKBM\\JejakKBM.exe, ukuran 18,165,843 byte, LastWriteTimeUtc 2026-11-29 11:47:12 (18:47:12 WIB).
+- Smoke test memakai LOCALAPPDATA sementara: database runtime berhasil disiapkan di folder sementara; backend terpilih pada 127.0.0.1:62743; /health menjawab status ok dengan service jejak-kbm-api; log mencatat Flet app has started dan App session started.
+- Pemeriksaan window pada smoke test ini tidak konklusif karena script memeriksa window handle proses launcher, bukan proses klien Flet. Jangan menganggap pemeriksaan window ini berhasil. Pemeriksaan visual native login screen dari Track E1 tetap menjadi verifikasi visual terakhir; perubahan E2 hanya berupa teks petunjuk.
+- Folder data sementara dihapus setelah tes. Tidak ada proses aplikasi JejakKBM yang tertinggal; tidak ada database proyek asli yang disentuh.
+- Tidak ada commit/push.
+
+Status:
+- Build EXE terbaru berhasil dan backend smoke test lulus.
+- Login/bootstrap end-to-end dan interaksi seluruh fitur masih perlu diuji oleh pengguna.
+- APK tetap ditunda sampai EXE memperoleh feedback dan arsitektur backend lintas perangkat ditentukan.

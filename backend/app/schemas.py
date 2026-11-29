@@ -99,6 +99,38 @@ class ScheduleSlotUpdate(ScheduleSlotData):
     pass
 
 
+class ScheduleWeekSlotData(ScheduleSlotData):
+    id: int | None = Field(default=None, ge=1)
+    teacher_id: int | None = Field(default=None, ge=1)
+    subject_id: int | None = Field(default=None, ge=1)
+
+
+class ScheduleWeekUpdate(BaseModel):
+    slots: list[ScheduleWeekSlotData] = Field(max_length=120)
+
+    @model_validator(mode="after")
+    def validate_special_school_slots(self):
+        for slot in self.slots:
+            if slot.day_of_week == "Monday" and slot.jp_number == 1:
+                if (
+                    slot.slot_type != "ASSEMBLY"
+                    or slot.start_time != "07:00"
+                    or slot.end_time != "07:45"
+                ):
+                    raise ValueError(
+                        "Senin JP 1 wajib berupa Apel (07:00-07:45)."
+                    )
+            if (
+                slot.day_of_week == "Friday"
+                and slot.jp_number in (1, 2)
+                and slot.slot_type != "COCURRICULAR"
+            ):
+                raise ValueError(
+                    "Jumat JP 1 dan JP 2 wajib bertipe Kokurikuler."
+                )
+        return self
+
+
 class ScheduleTeacherResponse(BaseModel):
     slot_id: int
     teacher_id: int

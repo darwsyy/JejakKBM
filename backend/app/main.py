@@ -57,6 +57,7 @@ from app.schemas import (
     ScheduleSlotCreate,
     ScheduleSlotResponse,
     ScheduleSlotUpdate,
+    ScheduleWeekUpdate,
     ScheduleTeacherResponse,
     ScheduleSubjectResponse,
     SubjectCreate,
@@ -736,6 +737,228 @@ def get_schedule_slots(
         ScheduleSlot.day_of_week,
         ScheduleSlot.slot_order,
     ).all()
+
+
+@app.get(
+    "/classes/{class_id}/schedule-week",
+    tags=["Schedule"],
+    dependencies=[Depends(get_current_user)],
+)
+def get_schedule_week(class_id: int, db: Session = Depends(get_db)):
+    classroom = db.query(Classroom).filter(Classroom.id == class_id).first()
+    if classroom is None:
+        raise HTTPException(status_code=404, detail="Kelas tidak ditemukan.")
+
+    slots = db.query(ScheduleSlot).filter(
+        ScheduleSlot.class_id == class_id
+    ).order_by(ScheduleSlot.day_of_week, ScheduleSlot.slot_order).all()
+    slot_ids = [slot.id for slot in slots]
+    teacher_assignments = db.query(ScheduleTeacherAssignment).filter(
+        ScheduleTeacherAssignment.slot_id.in_(slot_ids)
+    ).all() if slot_ids else []
+    subject_assignments = db.query(ScheduleSubjectAssignment).filter(
+        ScheduleSubjectAssignment.slot_id.in_(slot_ids)
+    ).all() if slot_ids else []
+    teacher_ids = {item.teacher_id for item in teacher_assignments}
+    subject_ids = {item.subject_id for item in subject_assignments}
+    teachers = {
+        item.id: item for item in db.query(User).filter(User.id.in_(teacher_ids)).all()
+    } if teacher_ids else {}
+    subjects = {
+        item.id: item for item in db.query(Subject).filter(Subject.id.in_(subject_ids)).all()
+    } if subject_ids else {}
+    teacher_by_slot = {
+        item.slot_id: teachers.get(item.teacher_id) for item in teacher_assignments
+    }
+    subject_by_slot = {
+        item.slot_id: subjects.get(item.subject_id) for item in subject_assignments
+    }
+
+    return [
+        {
+            **ScheduleSlotResponse.model_validate(slot).model_dump(),
+            "teacher_id": teacher_by_slot[slot.id].id
+                if teacher_by_slot.get(slot.id) else None,
+            "teacher_name": teacher_by_slot[slot.id].full_name
+                if teacher_by_slot.get(slot.id) else None,
+            "subject_id": subject_by_slot[slot.id].id
+                if subject_by_slot.get(slot.id) else None,
+            "subject_name": subject_by_slot[slot.id].name
+                if subject_by_slot.get(slot.id) else None,
+        }
+        for slot in slots
+    ]
+
+
+@app.put(
+    "/classes/{class_id}/schedule-week",
+    tags=["Schedule"],
+    dependencies=[Depends(require_roles("admin"))],
+)
+def save_schedule_week(
+    class_id: int,
+    data: ScheduleWeekUpdate,
+    db: Session = Depends(get_db),
+):
+    classroom = db.query(Classroom).filter(Classroom.id == class_id).first()
+    if classroom is None:
+        raise HTTPException(status_code=404, detail="Kelas tidak ditemukan.")
+
+    current_slots = db.query(ScheduleSlot).filter(
+        ScheduleSlot.class_id == class_id
+    ).all()
+    current_by_id = {slot.id: slot for slot in current_slots}
+    submitted_ids = [item.id for item in data.slots if item.id is not None]
+    if len(submitted_ids) != len(set(submitted_ids)):
+        raise HTTPException(status_code=422, detail="ID slot dikirim lebih dari sekali.")
+    if any(slot_id not in current_by_id for slot_id in submitted_ids):
+        raise HTTPException(
+            status_code=422,
+            detail="Ada ID slot yang tidak terdaftar pada kelas ini.",
+        )
+
+    # Validasi seluruh minggu dilakukan sebelum menyentuh database.
+    seen_order = set()
+    seen_jp = set()
+    by_day = {}
+    for item in data.slots:
+        order_key = (item.day_of_week, item.slot_order)
+        if order_key in seen_order:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Urutan slot {item.slot_order} duplikat pada {item.day_of_week}.",
+            )
+        seen_order.add(order_key)
+        if item.jp_number is not None:
+            jp_key = (item.day_of_week, item.jp_number)
+            if jp_key in seen_jp:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"JP {item.jp_number} duplikat pada {item.day_of_week}.",
+                )
+            seen_jp.add(jp_key)
+        by_day.setdefault(item.day_of_week, []).append(item)
+
+    for day, day_slots in by_day.items():
+        ordered = sorted(day_slots, key=lambda item: item.start_time)
+        for previous, current in zip(ordered, ordered[1:]):
+            if current.start_time < previous.end_time:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Jadwal {day} bertabrakan: "
+                           f"{previous.start_time}-{previous.end_time} dan "
+                           f"{current.start_time}-{current.end_time}.",
+                )
+
+    teacher_ids = {item.teacher_id for item in data.slots if item.teacher_id is not None}
+    subject_ids = {item.subject_id for item in data.slots if item.subject_id is not None}
+    teachers = {
+        user.id: user for user in db.query(User).filter(User.id.in_(teacher_ids)).all()
+    } if teacher_ids else {}
+    subjects = {
+        subject.id: subject
+        for subject in db.query(Subject).filter(Subject.id.in_(subject_ids)).all()
+    } if subject_ids else {}
+    for item in data.slots:
+        if item.slot_type != "LESSON" and (item.teacher_id or item.subject_id):
+            raise HTTPException(
+                status_code=400,
+                detail="Guru dan mata pelajaran hanya dapat dipasang pada slot LESSON.",
+            )
+        if item.teacher_id is not None:
+            teacher = teachers.get(item.teacher_id)
+            if teacher is None or teacher.role != "teacher" or not teacher.is_active:
+                raise HTTPException(status_code=400, detail="Guru harus merupakan akun guru aktif.")
+        if item.subject_id is not None and item.subject_id not in subjects:
+            raise HTTPException(status_code=404, detail="Mata pelajaran tidak ditemukan.")
+
+    referenced_ids = {
+        row.slot_id for row in db.query(JournalSessionSlot).filter(
+            JournalSessionSlot.slot_id.in_(list(current_by_id))
+        ).all()
+    } if current_by_id else set()
+    submitted_by_id = {item.id: item for item in data.slots if item.id is not None}
+
+    for slot_id in referenced_ids:
+        old_slot = current_by_id[slot_id]
+        new_item = submitted_by_id.get(slot_id)
+        old_teacher = db.query(ScheduleTeacherAssignment).filter(
+            ScheduleTeacherAssignment.slot_id == slot_id
+        ).first()
+        old_subject = db.query(ScheduleSubjectAssignment).filter(
+            ScheduleSubjectAssignment.slot_id == slot_id
+        ).first()
+        if new_item is None or any((
+            old_slot.day_of_week != new_item.day_of_week,
+            old_slot.slot_order != new_item.slot_order,
+            old_slot.jp_number != new_item.jp_number,
+            old_slot.start_time != new_item.start_time,
+            old_slot.end_time != new_item.end_time,
+            old_slot.slot_type != new_item.slot_type,
+            (old_teacher.teacher_id if old_teacher else None) != new_item.teacher_id,
+            (old_subject.subject_id if old_subject else None) != new_item.subject_id,
+        )):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Slot ID {slot_id} sudah dipakai jurnal dan tidak boleh diubah/dihapus.",
+            )
+
+    try:
+        # Hapus slot yang dikeluarkan dari draft, setelah pemeriksaan riwayat.
+        removed_ids = set(current_by_id) - set(submitted_ids)
+        for slot_id in removed_ids:
+            for model in (ScheduleTeacherAssignment, ScheduleSubjectAssignment):
+                assignment = db.query(model).filter(model.slot_id == slot_id).first()
+                if assignment:
+                    db.delete(assignment)
+            db.delete(current_by_id[slot_id])
+
+        # Kosongkan sementara kunci unik agar pertukaran nomor JP/urutan antar-slot aman.
+        for slot in current_slots:
+            if slot.id in submitted_ids:
+                slot.slot_order = -slot.id
+                slot.jp_number = None
+        db.flush()
+
+        saved_slots = []
+        for item in data.slots:
+            values = item.model_dump(exclude={"id", "teacher_id", "subject_id"})
+            if item.id is None:
+                slot = ScheduleSlot(class_id=class_id, **values)
+                db.add(slot)
+                db.flush()
+            else:
+                slot = current_by_id[item.id]
+                for field, value in values.items():
+                    setattr(slot, field, value)
+            saved_slots.append((slot, item))
+
+        db.flush()
+        for slot, item in saved_slots:
+            for model, field_name, value in (
+                (ScheduleTeacherAssignment, "teacher_id", item.teacher_id),
+                (ScheduleSubjectAssignment, "subject_id", item.subject_id),
+            ):
+                assignment = db.query(model).filter(model.slot_id == slot.id).first()
+                if value is None:
+                    if assignment:
+                        db.delete(assignment)
+                elif assignment is None:
+                    db.add(model(slot_id=slot.id, **{field_name: value}))
+                else:
+                    setattr(assignment, field_name, value)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Penyimpanan jadwal gagal karena konflik data. Tidak ada perubahan yang disimpan.",
+        )
+    except Exception:
+        db.rollback()
+        raise
+
+    return {"saved_slots": len(saved_slots), "deleted_slots": len(removed_ids)}
 
 
 @app.put(

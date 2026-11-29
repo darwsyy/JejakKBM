@@ -1,6 +1,12 @@
 import flet as ft
 
-from frontend.app import main, suggest_next_schedule_values
+from frontend.app import (
+    default_schedule_slot_type,
+    main,
+    suggest_next_schedule_values,
+    validate_schedule_week_draft,
+)
+from frontend.schedule_excel import export_schedule_xlsx, import_schedule_xlsx
 
 
 class FakePage:
@@ -34,6 +40,14 @@ def test_main_builds_login_screen_without_network_access():
     assert page.controls
     assert any(isinstance(control, ft.Container) for control in page.controls)
 
+
+
+def test_special_weekday_slot_types_are_suggested_automatically():
+    assert default_schedule_slot_type("Monday", 1) == "ASSEMBLY"
+    assert default_schedule_slot_type("Friday", 1) == "COCURRICULAR"
+    assert default_schedule_slot_type("Friday", 2) == "COCURRICULAR"
+    assert default_schedule_slot_type("Friday", 3) == "LESSON"
+    assert default_schedule_slot_type("Tuesday", 1) == "LESSON"
 
 
 def test_schedule_suggestions_start_at_first_jp_for_empty_day():
@@ -78,6 +92,109 @@ def test_schedule_suggestions_advance_after_existing_slots():
     }
 
 
+def test_weekly_schedule_draft_validator_accepts_separate_days_and_breaks():
+    slots = [
+        {
+            "day_of_week": "Monday", "slot_order": 1, "jp_number": 1,
+            "start_time": "07:00", "end_time": "07:45", "slot_type": "ASSEMBLY",
+        },
+        {
+            "day_of_week": "Monday", "slot_order": 2, "jp_number": None,
+            "start_time": "10:00", "end_time": "10:15", "slot_type": "BREAK",
+        },
+        {
+            "day_of_week": "Tuesday", "slot_order": 1, "jp_number": 1,
+            "start_time": "07:00", "end_time": "07:45", "slot_type": "LESSON",
+        },
+    ]
+
+    assert validate_schedule_week_draft(slots) == []
+
+
+def test_weekly_schedule_draft_validator_rejects_invalid_time_format():
+    slots = [{
+        "day_of_week": "Tuesday", "slot_order": 1, "jp_number": 1,
+        "start_time": "27:00", "end_time": "27:45", "slot_type": "LESSON",
+    }]
+
+    errors = validate_schedule_week_draft(slots)
+
+    assert any("format waktu harus HH:MM" in error for error in errors)
+
+
+def test_weekly_schedule_draft_validator_rejects_invalid_special_day_slots():
+    slots = [
+        {
+            "day_of_week": "Monday", "slot_order": 1, "jp_number": 1,
+            "start_time": "07:00", "end_time": "07:45", "slot_type": "LESSON",
+        },
+        {
+            "day_of_week": "Friday", "slot_order": 1, "jp_number": 1,
+            "start_time": "07:00", "end_time": "07:45", "slot_type": "LESSON",
+        },
+    ]
+
+    errors = validate_schedule_week_draft(slots)
+
+    assert any("Senin JP 1 wajib berupa Apel" in error for error in errors)
+    assert any("Jumat JP 1 dan JP 2 wajib bertipe Kokurikuler" in error for error in errors)
+
+
+def test_weekly_schedule_draft_validator_rejects_duplicate_jp_and_overlap():
+    slots = [
+        {
+            "day_of_week": "Monday", "slot_order": 1, "jp_number": 1,
+            "start_time": "07:00", "end_time": "07:45", "slot_type": "LESSON",
+        },
+        {
+            "day_of_week": "Monday", "slot_order": 2, "jp_number": 1,
+            "start_time": "07:30", "end_time": "08:15", "slot_type": "LESSON",
+        },
+    ]
+
+    errors = validate_schedule_week_draft(slots)
+
+    assert any("duplikat" in error for error in errors)
+    assert any("bertabrakan" in error for error in errors)
+
+
+def test_schedule_excel_round_trip_preserves_slot_and_assignments():
+    subjects = [{"id": 3, "name": "Matematika"}]
+    teachers = [{
+        "id": 7, "username": "guru7", "full_name": "Guru Tujuh",
+    }]
+    slots = [{
+        "id": 12,
+        "day_of_week": "Tuesday",
+        "slot_order": 1,
+        "jp_number": 1,
+        "start_time": "07:00",
+        "end_time": "07:45",
+        "slot_type": "LESSON",
+        "subject_id": 3,
+        "teacher_id": 7,
+    }]
+
+    content = export_schedule_xlsx(1, "X TKJ 1", slots, subjects, teachers)
+    imported = import_schedule_xlsx(content, 1, subjects, teachers)
+
+    assert len(imported) == 1
+    assert imported[0]["id"] == 12
+    assert imported[0]["subject_id"] == 3
+    assert imported[0]["teacher_id"] == 7
+    assert imported[0]["day_of_week"] == "Tuesday"
+
+
+def test_schedule_excel_import_rejects_wrong_class():
+    content = export_schedule_xlsx(1, "X TKJ 1", [], [], [])
+
+    try:
+        import_schedule_xlsx(content, 2, [], [])
+    except ValueError as error:
+        assert "bukan kelas yang dipilih" in str(error)
+    else:
+        raise AssertionError("Import seharusnya menolak ID kelas yang berbeda.")
+
 
 class FakeApi:
     def __init__(self, role, user_id):
@@ -86,6 +203,7 @@ class FakeApi:
         self.user_id = user_id
         self.calls = []
         self.roster_failures = 0
+        self.week_schedule = []
         self.current_slot = {
             "slot_id": 11,
             "class_id": 1,
@@ -118,8 +236,29 @@ class FakeApi:
 
     def get(self, path, params=None):
         self.calls.append(("GET", path, params))
+        if path == "/dashboard/daily":
+            return {
+                "report_date": "2026-11-29",
+                "total_classes": 3,
+                "total_journals": 2,
+                "status_counts": {
+                    "DRAFT": 1,
+                    "SUBMITTED": 0,
+                    "RESUBMITTED": 0,
+                    "REVISION_REQUIRED": 0,
+                    "APPROVED": 1,
+                    "REJECTED": 0,
+                },
+                "missing_classes": ["X TKJ 3"],
+            }
+        if path == "/users":
+            return []
+        if path == "/subjects":
+            return []
         if path == "/classes":
             return [{"id": 1, "name": "MVP", "academic_year": "2026/2027"}]
+        if path == "/classes/1/schedule-week":
+            return list(self.week_schedule)
         if path == "/journals":
             return []
         if path == "/classes/1/officer-current":
@@ -143,6 +282,15 @@ class FakeApi:
         if path == "/journal-sessions/91/class-attendance":
             return []
         raise AssertionError(f"Unexpected GET: {path}")
+
+    def put(self, path, data=None):
+        self.calls.append(("PUT", path, data))
+        if path == "/classes/1/schedule-week":
+            return {
+                "saved_slots": len(data["slots"]),
+                "deleted_slots": 0,
+            }
+        return None
 
     def request(self, method, path, data=None, params=None):
         self.calls.append((method, path, data))
@@ -199,6 +347,141 @@ def _click(page, label):
     control.on_click(None)
 
 
+def test_admin_can_edit_and_save_a_weekly_schedule_draft(monkeypatch):
+    fake_api = FakeApi("admin", 1)
+    monkeypatch.setattr("frontend.app.ApiClient", lambda: fake_api)
+    page = InteractiveFakePage()
+
+    main(page)
+    _find_field(page, "Username").value = "admin"
+    _find_field(page, "Password").value = "password"
+    _click(page, "Masuk")
+    _click(page, "Editor jadwal mingguan")
+
+    _click(page, "Slot baru")
+    _find_dropdown(page, "Hari").value = "Tuesday"
+    _find_field(page, "Nomor JP").value = "1"
+    _find_field(page, "Mulai").value = "07:00"
+    _find_field(page, "Selesai").value = "07:45"
+    _click(page, "Terapkan ke draft")
+    _click(page, "Salin slot")
+    _find_dropdown(page, "Hari").value = "Wednesday"
+    _click(page, "Tempel slot")
+    _click(page, "Simpan seluruh jadwal")
+
+    save_calls = [
+        call for call in fake_api.calls
+        if call[0] == "PUT" and call[1] == "/classes/1/schedule-week"
+    ]
+    assert len(save_calls) == 1
+    assert len(save_calls[0][2]["slots"]) == 2
+    assert {slot["day_of_week"] for slot in save_calls[0][2]["slots"]} == {
+        "Tuesday", "Wednesday",
+    }
+
+
+def test_admin_can_duplicate_a_weekday_in_the_schedule_draft(monkeypatch):
+    fake_api = FakeApi("admin", 1)
+    fake_api.week_schedule = [{
+        "id": 8,
+        "class_id": 1,
+        "day_of_week": "Tuesday",
+        "slot_order": 1,
+        "jp_number": 1,
+        "start_time": "07:00",
+        "end_time": "07:45",
+        "slot_type": "LESSON",
+        "teacher_id": None,
+        "teacher_name": None,
+        "subject_id": None,
+        "subject_name": None,
+    }]
+    monkeypatch.setattr("frontend.app.ApiClient", lambda: fake_api)
+    page = InteractiveFakePage()
+
+    main(page)
+    _find_field(page, "Username").value = "admin"
+    _find_field(page, "Password").value = "password"
+    _click(page, "Masuk")
+    _click(page, "Editor jadwal mingguan")
+    _find_dropdown(page, "Hari").value = "Tuesday"
+    _find_dropdown(page, "Hari tujuan duplikasi").value = "Wednesday"
+    _click(page, "Duplikasi hari")
+    _click(page, "Simpan seluruh jadwal")
+
+    save_call = next(
+        call for call in fake_api.calls
+        if call[0] == "PUT" and call[1] == "/classes/1/schedule-week"
+    )
+    assert len(save_call[2]["slots"]) == 2
+    assert {slot["day_of_week"] for slot in save_call[2]["slots"]} == {
+        "Tuesday", "Wednesday",
+    }
+
+
+def test_admin_cannot_accidentally_discard_unsaved_schedule_draft(monkeypatch):
+    fake_api = FakeApi("admin", 1)
+    monkeypatch.setattr("frontend.app.ApiClient", lambda: fake_api)
+    page = InteractiveFakePage()
+
+    main(page)
+    _find_field(page, "Username").value = "admin"
+    _find_field(page, "Password").value = "password"
+    _click(page, "Masuk")
+    _click(page, "Editor jadwal mingguan")
+
+    initial_loads = sum(
+        call[0] == "GET" and call[1] == "/classes/1/schedule-week"
+        for call in fake_api.calls
+    )
+    _click(page, "Slot baru")
+    _click(page, "Muat ulang")
+
+    blocked_loads = sum(
+        call[0] == "GET" and call[1] == "/classes/1/schedule-week"
+        for call in fake_api.calls
+    )
+    assert blocked_loads == initial_loads
+
+    _click(page, "Buang draft & muat ulang")
+    discarded_loads = sum(
+        call[0] == "GET" and call[1] == "/classes/1/schedule-week"
+        for call in fake_api.calls
+    )
+    assert discarded_loads == initial_loads + 1
+
+
+def test_admin_dashboard_shows_daily_metrics_and_navigation(monkeypatch):
+    fake_api = FakeApi("admin", 1)
+    monkeypatch.setattr("frontend.app.ApiClient", lambda: fake_api)
+    page = InteractiveFakePage()
+
+    main(page)
+    _find_field(page, "Username").value = "admin"
+    _find_field(page, "Password").value = "password"
+    _click(page, "Masuk")
+
+    visible_text = [
+        control.value for control in _walk_flet_controls(page.controls)
+        if isinstance(control, ft.Text)
+    ]
+    assert "Total kelas" in visible_text
+    assert "Jurnal tercatat" in visible_text
+    assert "Belum membuat" in visible_text
+    assert "X TKJ 3" in visible_text
+    assert "PENGGUNA" in visible_text
+    assert "DATA MASTER" in visible_text
+    assert "JADWAL" in visible_text
+    assert "LAPORAN" in visible_text
+
+    _click(page, "Data pengguna")
+    visible_text = [
+        control.value for control in _walk_flet_controls(page.controls)
+        if isinstance(control, ft.Text)
+    ]
+    assert "Jumlah akun: 0" in visible_text
+
+
 def test_class_officer_frontend_loads_assignment_and_creates_journal(monkeypatch):
     fake_api = FakeApi("class_officer", 7)
     monkeypatch.setattr("frontend.app.ApiClient", lambda: fake_api)
@@ -208,6 +491,7 @@ def test_class_officer_frontend_loads_assignment_and_creates_journal(monkeypatch
     _find_field(page, "Username").value = "test-user"
     _find_field(page, "Password").value = "password"
     _click(page, "Masuk")
+    _click(page, "Buat jurnal harian")
 
     class_choice = _find_dropdown(page, "Kelas yang ditugaskan")
     assert [option.key for option in class_choice.options] == ["1"]
@@ -233,6 +517,7 @@ def test_teacher_quick_attendance_can_retry_after_roster_network_error(monkeypat
     _find_field(page, "Username").value = "test-user"
     _find_field(page, "Password").value = "password"
     _click(page, "Masuk")
+    _click(page, "Jadwal mengajar hari ini")
 
     _find_field(page, "Materi pembelajaran").value = "Materi uji"
     _click(page, "Mulai / simpan sesi JP aktif")

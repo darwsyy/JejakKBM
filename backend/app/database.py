@@ -1,11 +1,16 @@
+import os
 from pathlib import Path
 
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
-# Selalu gunakan database di root proyek, tidak bergantung pada working directory.
+# Path default tetap di root proyek untuk pengembangan. Aplikasi desktop dapat
+# mengarahkan database ke direktori data pengguna melalui environment variable.
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DATABASE_PATH = PROJECT_ROOT / "jejak_kbm.db"
+DATABASE_PATH = Path(
+    os.getenv("JEJAKKBM_DATABASE_PATH", str(PROJECT_ROOT / "jejak_kbm.db"))
+).expanduser().resolve()
+DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
 DATABASE_URL = f"sqlite:///{DATABASE_PATH.as_posix()}"
 
 engine = create_engine(
