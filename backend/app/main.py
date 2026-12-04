@@ -1,20 +1,23 @@
+import asyncio
 import csv
+import json
+import logging
 import re
-from datetime import date, datetime, timedelta
+from contextlib import asynccontextmanager
+from datetime import date, datetime, time as clock_time, timedelta, timezone
 from io import BytesIO, StringIO
-from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, HTTPException, Response, status
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.database import get_db
+from app.database import SessionLocal, get_db
 from app.auth import (
     TOKEN_LIFETIME_SECONDS, create_access_token, get_current_user,
     hash_password, require_roles, verify_password,
 )
 from app.models import (
-    AttendanceRecord, ClassAttendanceRecord, ClassRosterNumber, AuditLog, ClassOfficerAssignment, ClassOfficerPeriod, Classroom, DailyJournal, DutyRoster, JournalReview, JournalSession, JournalSessionSlot, Notification, ScheduleSlot, ScheduleTeacherAssignment,
+    AttendanceRecord, ClassAttendanceRecord, ClassRosterNumber, AuditLog, ClassOfficerAssignment, ClassOfficerPeriod, Classroom, DailyCutoffReport, DailyJournal, DutyRoster, JournalReview, JournalSession, JournalSessionSlot, Notification, ScheduleSlot, ScheduleTeacherAssignment, TeacherDailyConfirmation,
     ScheduleSubjectAssignment, Student, Subject, Teacher, User,
 )
 from app.schemas import (
@@ -23,6 +26,8 @@ from app.schemas import (
     ClassDashboardReviewResponse,
     NotificationResponse,
     DailyDashboardResponse,
+    DailyCutoffReportResponse,
+    ClassJournalEntryBatchCreate,
     ClassOfficerResponse,
     DailyJournalCreate,
     DailyJournalResponse,
@@ -44,7 +49,9 @@ from app.schemas import (
     ClassRosterSizeUpdate,
     ClassRosterNumberResponse,
     ClassAttendanceBatchCreate,
+    ClassAttendanceSessionBatchCreate,
     ClassAttendanceRecordResponse,
+    ClassAttendanceRecordUpdate,
     ClassOfficerPeriodCreate,
     ClassOfficerPeriodResponse,
     ClassroomCreate,
@@ -81,10 +88,131 @@ from app.schemas import (
     StudentAttendanceSummary,
 )
 
+SCHOOL_TIMEZONE = timezone(timedelta(hours=7), name="WIB")
+DAILY_REPORT_CUTOFF = clock_time(17, 0)
+
+
+def generate_daily_cutoff_report(db: Session, report_date: date) -> DailyCutoffReport:
+    """Simpan snapshot idempoten kondisi seluruh jurnal pada cutoff harian."""
+    existing = db.query(DailyCutoffReport).filter(
+        DailyCutoffReport.report_date == report_date
+    ).first()
+    if existing is not None:
+        return existing
+
+    classrooms = db.query(Classroom).order_by(Classroom.name).all()
+    journals = db.query(DailyJournal).filter(
+        DailyJournal.journal_date == report_date
+    ).all()
+    journal_by_class = {journal.class_id: journal for journal in journals}
+    statuses = [
+        "DRAFT", "SUBMITTED", "UNDER_REVIEW", "REVISION_REQUIRED",
+        "RESUBMITTED", "APPROVED",
+    ]
+    status_counts = {status_name: 0 for status_name in statuses}
+    class_rows = []
+    missing_classes = []
+    submitted_count = 0
+    late_count = 0
+
+    for classroom in classrooms:
+        journal = journal_by_class.get(classroom.id)
+        journal_status = journal.status if journal else "MISSING"
+        if journal_status in status_counts:
+            status_counts[journal_status] += 1
+        is_submitted = bool(journal and journal.status != "DRAFT")
+        is_late = bool(journal and journal.is_late)
+        if is_submitted:
+            submitted_count += 1
+        else:
+            missing_classes.append(classroom.name)
+        if is_late:
+            late_count += 1
+        class_rows.append({
+            "class_id": classroom.id,
+            "class_name": classroom.name,
+            "journal_id": journal.id if journal else None,
+            "journal_status": journal_status,
+            "is_submitted": is_submitted,
+            "is_late": is_late,
+            "submitted_at": journal.submitted_at.isoformat() if journal and journal.submitted_at else None,
+        })
+
+    snapshot = {
+        "missing_classes": missing_classes,
+        "status_counts": status_counts,
+        "classes": class_rows,
+    }
+    report = DailyCutoffReport(
+        report_date=report_date,
+        generated_at=datetime.now(SCHOOL_TIMEZONE).replace(tzinfo=None),
+        total_classes=len(classrooms),
+        submitted_count=submitted_count,
+        late_count=late_count,
+        snapshot_json=json.dumps(snapshot, ensure_ascii=False),
+    )
+    db.add(report)
+    try:
+        db.commit()
+        db.refresh(report)
+    except IntegrityError:
+        db.rollback()
+        report = db.query(DailyCutoffReport).filter(
+            DailyCutoffReport.report_date == report_date
+        ).first()
+        if report is None:
+            raise
+    return report
+
+
+async def daily_cutoff_scheduler():
+    """Jalankan snapshot pukul 17.00 WIB; kejar snapshot hari ini saat startup terlambat."""
+    while True:
+        now = datetime.now(SCHOOL_TIMEZONE)
+        cutoff = datetime.combine(now.date(), DAILY_REPORT_CUTOFF, tzinfo=SCHOOL_TIMEZONE)
+        if now >= cutoff:
+            db = SessionLocal()
+            try:
+                generate_daily_cutoff_report(db, now.date())
+            except Exception:
+                db.rollback()
+                logging.exception("Gagal membuat snapshot laporan cutoff %s", now.date())
+            finally:
+                db.close()
+            next_cutoff = datetime.combine(
+                now.date() + timedelta(days=1),
+                DAILY_REPORT_CUTOFF,
+                tzinfo=SCHOOL_TIMEZONE,
+            )
+        else:
+            next_cutoff = cutoff
+        delay = max(1.0, min((next_cutoff - now).total_seconds(), 60.0))
+        await asyncio.sleep(delay)
+
+
+@asynccontextmanager
+async def app_lifespan(application):
+    scheduler_task = None
+    # TestClient mengganti dependency database dengan DB sementara; scheduler
+    # tidak boleh menyentuh database runtime selama pengujian.
+    if get_db not in application.dependency_overrides:
+        scheduler_task = asyncio.create_task(daily_cutoff_scheduler())
+    try:
+        yield
+    finally:
+        if scheduler_task is not None:
+            scheduler_task.cancel()
+            try:
+                await scheduler_task
+            except asyncio.CancelledError:
+                pass
+
+
 app = FastAPI(
     title="JejakKBM API",
     description="Backend API untuk sistem jurnal kegiatan belajar mengajar.",
     version="0.1.0",
+    lifespan=app_lifespan,
 )
 
 @app.get("/health", tags=["Health"])
@@ -140,7 +268,7 @@ def ensure_class_roster_access(db: Session, class_id: int, user: User) -> None:
     if user.role == "admin":
         return
 
-    today_wib = datetime.now(ZoneInfo("Asia/Jakarta")).date()
+    today_wib = datetime.now(SCHOOL_TIMEZONE).date()
     if user.role == "class_officer":
         assignment = db.query(ClassOfficerPeriod.id).filter(
             ClassOfficerPeriod.class_id == class_id,
@@ -199,11 +327,55 @@ def bootstrap_admin(data: AdminBootstrap, db: Session = Depends(get_db)):
 
 @app.post("/auth/login", response_model=TokenResponse, tags=["Authentication"])
 def login(data: LoginRequest, db: Session = Depends(get_db)):
-    user = db.query(User).filter(User.username == data.username).first()
+    identifier = data.username.strip()
+
+    # Identitas guru menggunakan kode guru (Teacher.nip), bukan username internal.
+    teacher_record = (
+        db.query(Teacher, User)
+        .join(User, User.id == Teacher.user_id)
+        .filter(Teacher.nip == identifier)
+        .first()
+    )
+    user = teacher_record[1] if teacher_record else None
+
+    # Akun kelas masuk menggunakan nama kelas; relasi lama tetap dipakai sehingga
+    # akun petugas yang sudah ada tidak perlu dihapus atau dibuat ulang.
+    if user is None:
+        user = (
+            db.query(User)
+            .join(ClassOfficerAssignment, ClassOfficerAssignment.user_id == User.id)
+            .join(Classroom, Classroom.id == ClassOfficerAssignment.class_id)
+            .filter(
+                User.role == "class_officer",
+                Classroom.name.ilike(identifier),
+            )
+            .first()
+        )
+
+    # Kompatibilitas sementara untuk akun guru lama yang belum memiliki profil
+    # Teacher/kode guru. Akun guru yang sudah memiliki kode wajib login dengan kode.
+    if user is None:
+        legacy_user = db.query(User).filter(User.username == identifier).first()
+        if legacy_user and legacy_user.role == "admin":
+            user = legacy_user
+        elif legacy_user and legacy_user.role == "teacher" and db.query(Teacher.id).filter(
+            Teacher.user_id == legacy_user.id,
+            Teacher.nip.is_not(None),
+        ).first() is None:
+            # Profil guru lama tanpa kode belum bisa memakai login berbasis kode.
+            # Izinkan username lama sampai admin melengkapi kode guru.
+            user = legacy_user
+        elif legacy_user and legacy_user.role == "class_officer" and db.query(
+            ClassOfficerAssignment.class_id
+        ).filter(ClassOfficerAssignment.user_id == legacy_user.id).first() is None:
+            # Akun petugas lama yang belum terhubung ke kelas tetap dapat masuk
+            # sementara dengan username sampai admin menautkannya ke kelas.
+            user = legacy_user
+
     if user is None or not user.is_active or not verify_password(data.password, user.password_hash):
         raise HTTPException(
             status_code=401,
-            detail="Username atau password salah.",
+            detail="Identitas atau password salah.",
             headers={"WWW-Authenticate": "Bearer"},
         )
     return TokenResponse(
@@ -350,30 +522,88 @@ def update_user(user_id: int, data: UserUpdate, db: Session = Depends(get_db)):
 
 @app.delete(
     "/users/{user_id}",
-    response_model=UserResponse,
     tags=["Users"],
 )
-def deactivate_user(
+def delete_user(
     user_id: int,
     db: Session = Depends(get_db),
     admin: User = Depends(require_roles("admin")),
 ):
-    user = db.query(User).filter(User.id == user_id).first()
-    if user is None:
+    """Hapus akun yang belum memiliki keterkaitan dengan riwayat jurnal."""
+    target = db.query(User).filter(User.id == user_id).first()
+    if target is None:
         raise HTTPException(status_code=404, detail="Pengguna tidak ditemukan.")
-    if isinstance(admin.id, int) and user.id == admin.id:
-        raise HTTPException(status_code=400, detail="Admin tidak dapat menonaktifkan akunnya sendiri.")
-    if user.role == "admin":
+    if isinstance(admin.id, int) and target.id == admin.id:
+        raise HTTPException(status_code=400, detail="Admin tidak dapat menghapus akun yang sedang digunakan.")
+    if target.role == "admin":
         active_admins = db.query(User).filter(
             User.role == "admin", User.is_active.is_(True)
         ).count()
-        if active_admins <= 1:
-            raise HTTPException(status_code=400, detail="Tidak dapat menonaktifkan admin aktif terakhir.")
-    user.is_active = False
-    user.token_version += 1
-    db.commit()
-    db.refresh(user)
-    return user
+        if target.is_active and active_admins <= 1:
+            raise HTTPException(status_code=400, detail="Tidak dapat menghapus admin aktif terakhir.")
+
+    historical_references = [
+        ("jurnal harian", db.query(DailyJournal.id).filter(
+            DailyJournal.officer_user_id == user_id
+        ).count()),
+        ("sesi pembelajaran", db.query(JournalSession.id).filter(
+            JournalSession.teacher_id == user_id
+        ).count()),
+        ("rekap absensi kelas", db.query(ClassAttendanceRecord.id).filter(
+            ClassAttendanceRecord.teacher_id == user_id
+        ).count()),
+        ("absensi siswa", db.query(AttendanceRecord.id).filter(
+            AttendanceRecord.teacher_id == user_id
+        ).count()),
+        ("pemeriksaan jurnal", db.query(JournalReview.id).filter(
+            JournalReview.reviewer_user_id == user_id
+        ).count()),
+    ]
+    linked_history = [label for label, count in historical_references if count]
+    if linked_history:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Akun tidak dapat dihapus karena masih tercatat dalam riwayat: "
+                + ", ".join(linked_history)
+                + ". Riwayat harus tetap utuh."
+            ),
+        )
+
+    # Lepas relasi operasional yang bukan catatan historis.
+    db.query(ClassOfficerAssignment).filter(
+        ClassOfficerAssignment.user_id == user_id
+    ).delete(synchronize_session=False)
+    db.query(ClassOfficerPeriod).filter(
+        ClassOfficerPeriod.user_id == user_id
+    ).delete(synchronize_session=False)
+    db.query(ScheduleTeacherAssignment).filter(
+        ScheduleTeacherAssignment.teacher_id == user_id
+    ).delete(synchronize_session=False)
+    db.query(Teacher).filter(Teacher.user_id == user_id).delete(
+        synchronize_session=False
+    )
+    db.query(DutyRoster).filter(
+        (DutyRoster.teacher_user_id == user_id)
+        | (DutyRoster.assigned_by_user_id == user_id)
+    ).delete(synchronize_session=False)
+    db.query(Notification).filter(
+        Notification.recipient_user_id == user_id
+    ).delete(synchronize_session=False)
+    db.query(AuditLog).filter(
+        AuditLog.actor_user_id == user_id
+    ).update({AuditLog.actor_user_id: None}, synchronize_session=False)
+
+    db.delete(target)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Akun masih terhubung dengan data lain dan belum dapat dihapus.",
+        )
+    return {"message": "Akun berhasil dihapus dari database.", "user_id": user_id}
 
 
 def ensure_class_roster(db: Session, class_id: int, roster_size: int = 40):
@@ -450,7 +680,7 @@ def create_classroom_with_officer(
         db.flush()
         officer = User(
             username=officer_username,
-            full_name=data.officer_full_name.strip(),
+            full_name=classroom.name,
             role="class_officer",
             password_hash=hash_password(data.officer_password),
         )
@@ -1753,6 +1983,235 @@ def get_daily_schedule(
 
 
 @app.get(
+    "/teachers/me/daily-progress",
+    tags=["Teacher Workflow"],
+    dependencies=[Depends(require_roles("teacher"))],
+)
+def get_teacher_daily_progress(
+    progress_date: date | None = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    selected_date = progress_date or datetime.now(SCHOOL_TIMEZONE).date()
+    day_name = selected_date.strftime("%A")
+    assignments = db.query(ScheduleTeacherAssignment, ScheduleSlot, Classroom).join(
+        ScheduleSlot, ScheduleSlot.id == ScheduleTeacherAssignment.slot_id
+    ).join(Classroom, Classroom.id == ScheduleSlot.class_id).filter(
+        ScheduleTeacherAssignment.teacher_id == current_user.id,
+        ScheduleSlot.day_of_week == day_name,
+        ScheduleSlot.slot_type == "LESSON",
+    ).order_by(ScheduleSlot.start_time, Classroom.name).all()
+
+    roster_counts = {}
+    tasks = []
+    for _assignment, slot, classroom in assignments:
+        subject_assignment = db.query(ScheduleSubjectAssignment).filter(
+            ScheduleSubjectAssignment.slot_id == slot.id
+        ).first()
+        subject = db.query(Subject).filter(
+            Subject.id == subject_assignment.subject_id
+        ).first() if subject_assignment else None
+        journal = db.query(DailyJournal).filter(
+            DailyJournal.class_id == classroom.id,
+            DailyJournal.journal_date == selected_date,
+        ).first()
+        link = db.query(JournalSessionSlot).join(
+            JournalSession, JournalSession.id == JournalSessionSlot.session_id
+        ).filter(
+            JournalSession.journal_id == journal.id,
+            JournalSessionSlot.slot_id == slot.id,
+            JournalSession.teacher_id == current_user.id,
+        ).first() if journal else None
+        session = db.query(JournalSession).filter(
+            JournalSession.id == link.session_id
+        ).first() if link else None
+
+        if classroom.id not in roster_counts:
+            roster_counts[classroom.id] = db.query(ClassRosterNumber.id).filter(
+                ClassRosterNumber.class_id == classroom.id,
+                ClassRosterNumber.is_active.is_(True),
+            ).count()
+
+        complete = False
+        if session:
+            recorded = db.query(ClassAttendanceRecord.attendance_number).filter(
+                ClassAttendanceRecord.session_id == session.id,
+                ClassAttendanceRecord.slot_id == slot.id,
+            ).count()
+            complete = roster_counts[classroom.id] > 0 and recorded == roster_counts[classroom.id]
+        material_saved = bool(session and session.material and session.material.strip())
+        class_entry_log = None
+        if session and journal:
+            class_entry_log = db.query(AuditLog).filter(
+                AuditLog.action == "SESSION_CREATED_BY_CLASS",
+                AuditLog.target_type == "DailyJournal",
+                AuditLog.target_id == journal.id,
+                AuditLog.details.like(f"%JP {slot.jp_number};%"),
+            ).first()
+        material_source = (
+            "CLASS_ACCOUNT" if class_entry_log else ("TEACHER" if session else None)
+        )
+        attendance_source = None
+        if session and complete:
+            attendance_log = db.query(AuditLog).filter(
+                AuditLog.action == "CLASS_ATTENDANCE_CONFIRMED",
+                AuditLog.target_type == "DailyJournal",
+                AuditLog.target_id == journal.id,
+                AuditLog.details.like(f"%JP {slot.jp_number}%"),
+            ).first()
+            if attendance_log is None:
+                attendance_log = db.query(AuditLog).filter(
+                    AuditLog.action == "COMBINED_CLASS_ATTENDANCE_CONFIRMED",
+                    AuditLog.target_type == "JournalSession",
+                    AuditLog.target_id == session.id,
+                ).first()
+            attendance_actor = db.query(User).filter(
+                User.id == attendance_log.actor_user_id
+            ).first() if attendance_log and attendance_log.actor_user_id else None
+            attendance_source = (
+                "CLASS_ACCOUNT" if attendance_actor and attendance_actor.role == "class_officer"
+                else ("TEACHER" if attendance_log else None)
+            )
+        tasks.append({
+            "class_id": classroom.id,
+            "class_name": classroom.name,
+            "subject_name": subject.name if subject else "Mapel belum ditentukan",
+            "slot_id": slot.id,
+            "slot_ids": [slot.id],
+            "jp_number": slot.jp_number,
+            "jp_numbers": [slot.jp_number],
+            "start_time": slot.start_time,
+            "end_time": slot.end_time,
+            "session_id": session.id if session else None,
+            "journal_id": journal.id if journal else None,
+            "material": session.material if session else "",
+            "material_source": material_source,
+            "material_saved": material_saved,
+            "attendance_source": attendance_source,
+            "attendance_complete": complete,
+            "status": (
+                "COMPLETE" if material_saved and complete
+                else ("MATERIAL_SAVED" if material_saved else "NOT_STARTED")
+            ),
+        })
+
+    confirmation = db.query(TeacherDailyConfirmation).filter(
+        TeacherDailyConfirmation.teacher_id == current_user.id,
+        TeacherDailyConfirmation.confirmation_date == selected_date,
+    ).first()
+    complete_count = sum(1 for task in tasks if task["status"] == "COMPLETE")
+    return {
+        "progress_date": selected_date,
+        "teacher_id": current_user.id,
+        "total_tasks": len(tasks),
+        "completed_tasks": complete_count,
+        "all_complete": bool(tasks) and complete_count == len(tasks),
+        "confirmed": confirmation is not None,
+        "confirmed_at": confirmation.confirmed_at if confirmation else None,
+        "tasks": tasks,
+    }
+
+
+@app.post(
+    "/teachers/me/daily-confirmation",
+    tags=["Teacher Workflow"],
+    dependencies=[Depends(require_roles("teacher"))],
+)
+def confirm_teacher_daily_work(
+    progress_date: date | None = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    selected_date = progress_date or datetime.now(SCHOOL_TIMEZONE).date()
+    day_name = selected_date.strftime("%A")
+    assignments = db.query(ScheduleTeacherAssignment, ScheduleSlot, Classroom).join(
+        ScheduleSlot, ScheduleSlot.id == ScheduleTeacherAssignment.slot_id
+    ).join(Classroom, Classroom.id == ScheduleSlot.class_id).filter(
+        ScheduleTeacherAssignment.teacher_id == current_user.id,
+        ScheduleSlot.day_of_week == day_name,
+        ScheduleSlot.slot_type == "LESSON",
+    ).all()
+    if not assignments:
+        raise HTTPException(status_code=409, detail="Tidak ada tugas mengajar terjadwal pada tanggal ini.")
+
+    session_ids = set()
+    incomplete = []
+    for _assignment, slot, classroom in assignments:
+        journal = db.query(DailyJournal).filter(
+            DailyJournal.class_id == classroom.id,
+            DailyJournal.journal_date == selected_date,
+        ).first()
+        link = db.query(JournalSessionSlot).join(
+            JournalSession, JournalSession.id == JournalSessionSlot.session_id
+        ).filter(
+            JournalSession.journal_id == journal.id,
+            JournalSessionSlot.slot_id == slot.id,
+            JournalSession.teacher_id == current_user.id,
+        ).first() if journal else None
+        session = db.query(JournalSession).filter(
+            JournalSession.id == link.session_id
+        ).first() if link else None
+        roster_count = db.query(ClassRosterNumber.id).filter(
+            ClassRosterNumber.class_id == classroom.id,
+            ClassRosterNumber.is_active.is_(True),
+        ).count()
+        recorded_count = db.query(ClassAttendanceRecord.id).filter(
+            ClassAttendanceRecord.session_id == session.id,
+            ClassAttendanceRecord.slot_id == slot.id,
+        ).count() if session else 0
+        if not session or not session.material.strip() or roster_count == 0 or recorded_count != roster_count:
+            incomplete.append(f"{classroom.name} JP {slot.jp_number}")
+        else:
+            session_ids.add(session.id)
+
+    if incomplete:
+        raise HTTPException(
+            status_code=409,
+            detail="Masih ada tugas yang belum lengkap: " + ", ".join(incomplete),
+        )
+
+    existing = db.query(TeacherDailyConfirmation).filter(
+        TeacherDailyConfirmation.teacher_id == current_user.id,
+        TeacherDailyConfirmation.confirmation_date == selected_date,
+    ).first()
+    if existing:
+        return {
+            "confirmed": True,
+            "confirmed_at": existing.confirmed_at,
+            "session_ids": json.loads(existing.session_ids_json),
+            "message": "Konfirmasi harian sebelumnya sudah tercatat.",
+        }
+
+    confirmation = TeacherDailyConfirmation(
+        teacher_id=current_user.id,
+        confirmation_date=selected_date,
+        confirmed_at=datetime.now(SCHOOL_TIMEZONE).replace(tzinfo=None),
+        session_ids_json=json.dumps(sorted(session_ids)),
+    )
+    db.add(confirmation)
+    add_audit_log(
+        db, current_user.id, "TEACHER_DAILY_WORK_CONFIRMED",
+        "TeacherDailyConfirmation", current_user.id,
+        f"Guru mengonfirmasi {len(session_ids)} sesi pada {selected_date}.",
+    )
+    try:
+        db.commit()
+        db.refresh(confirmation)
+    except IntegrityError:
+        db.rollback()
+        confirmation = db.query(TeacherDailyConfirmation).filter(
+            TeacherDailyConfirmation.teacher_id == current_user.id,
+            TeacherDailyConfirmation.confirmation_date == selected_date,
+        ).first()
+    return {
+        "confirmed": True,
+        "confirmed_at": confirmation.confirmed_at,
+        "session_ids": json.loads(confirmation.session_ids_json),
+        "message": "Pekerjaan mengajar harian berhasil dikonfirmasi. Pengiriman jurnal akun kelas tetap terpisah.",
+    }
+
+
+@app.get(
     "/teachers/me/current-schedule",
     tags=["Schedule"],
     dependencies=[Depends(require_roles("teacher"))],
@@ -1761,7 +2220,7 @@ def get_teacher_current_schedule(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    now = datetime.now(ZoneInfo("Asia/Jakarta"))
+    now = datetime.now(SCHOOL_TIMEZONE)
     today = now.date()
     day_name = today.strftime("%A")
     assignments = db.query(ScheduleTeacherAssignment, ScheduleSlot, Classroom).join(
@@ -1844,7 +2303,7 @@ def create_session_for_current_teacher_slot(
     if current_user.role != "teacher":
         raise HTTPException(status_code=403, detail="Fitur ini hanya untuk akun guru.")
 
-    now = datetime.now(ZoneInfo("Asia/Jakarta"))
+    now = datetime.now(SCHOOL_TIMEZONE)
     slot = db.query(ScheduleSlot).filter(ScheduleSlot.id == data.slot_id).first()
     if slot is None or slot.slot_type != "LESSON" or slot.jp_number is None:
         raise HTTPException(status_code=404, detail="Slot pelajaran tidak ditemukan.")
@@ -1894,7 +2353,10 @@ def create_session_for_current_teacher_slot(
     if journal.status != "DRAFT":
         raise HTTPException(status_code=409, detail="Jurnal hari ini tidak lagi berstatus DRAFT.")
 
-    start_time = data.actual_start_time or now.strftime("%H:%M")
+    # Teacher workflow no longer asks for manual actual-time input. When the
+    # client omits optional overrides, use the Admin-assigned timetable range.
+    # Using "now" here breaks entry for a lesson JP after its scheduled end.
+    start_time = data.actual_start_time or slot.start_time
     end_time = data.actual_end_time or slot.end_time
     session_data = JournalSessionCreate(
         slot_ids=[slot.id],
@@ -2045,6 +2507,47 @@ def get_daily_dashboard(
 
 
 @app.get(
+    "/reports/daily-cutoff",
+    response_model=DailyCutoffReportResponse,
+    tags=["Reports"],
+    dependencies=[Depends(require_roles("admin"))],
+)
+def get_daily_cutoff_report(
+    report_date: date | None = None,
+    db: Session = Depends(get_db),
+):
+    selected_date = report_date or datetime.now(SCHOOL_TIMEZONE).date()
+    report = db.query(DailyCutoffReport).filter(
+        DailyCutoffReport.report_date == selected_date
+    ).first()
+    now = datetime.now(SCHOOL_TIMEZONE)
+    if (
+        report is None
+        and selected_date == now.date()
+        and now.time().replace(tzinfo=None) >= DAILY_REPORT_CUTOFF
+    ):
+        report = generate_daily_cutoff_report(db, selected_date)
+    if report is None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Snapshot laporan belum tersedia. Snapshot harian dibuat otomatis "
+                "pada pukul 17.00 WIB; tanggal historis yang tidak memiliki snapshot "
+                "tidak dibuat ulang agar hasilnya tidak menyesatkan."
+            ),
+        )
+    snapshot = json.loads(report.snapshot_json)
+    return {
+        "report_date": report.report_date,
+        "generated_at": report.generated_at,
+        "total_classes": report.total_classes,
+        "submitted_count": report.submitted_count,
+        "late_count": report.late_count,
+        **snapshot,
+    }
+
+
+@app.get(
     "/journals/{journal_id}",
     response_model=DailyJournalResponse,
     tags=["Daily Journals"],
@@ -2176,6 +2679,146 @@ def create_journal_session(
     db.commit()
     db.refresh(session)
     return build_journal_session_response(db, session)
+
+
+@app.get(
+    "/journal-sessions/{session_id}",
+    response_model=JournalSessionResponse,
+    tags=["Journal Sessions"],
+    dependencies=[Depends(get_current_user)],
+)
+def get_journal_session(
+    session_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    session = db.query(JournalSession).filter(
+        JournalSession.id == session_id
+    ).first()
+    if session is None:
+        raise HTTPException(status_code=404, detail="Sesi pembelajaran tidak ditemukan.")
+    journal = db.query(DailyJournal).filter(
+        DailyJournal.id == session.journal_id
+    ).first()
+    ensure_journal_access(db, journal, current_user)
+    return build_journal_session_response(db, session)
+
+
+@app.post(
+    "/journals/{journal_id}/class-sessions/batch",
+    response_model=list[JournalSessionResponse],
+    status_code=status.HTTP_201_CREATED,
+    tags=["Journal Sessions"],
+    dependencies=[Depends(require_roles("class_officer"))],
+)
+def create_class_journal_entries(
+    journal_id: int,
+    data: ClassJournalEntryBatchCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Akun kelas mengisi materi beberapa JP sekaligus; guru/mapel diambil dari jadwal."""
+    journal = db.query(DailyJournal).filter(DailyJournal.id == journal_id).first()
+    if journal is None:
+        raise HTTPException(status_code=404, detail="Jurnal tidak ditemukan.")
+    if journal.status != "DRAFT":
+        raise HTTPException(status_code=409, detail="Jurnal sudah dikirim dan tidak dapat diubah.")
+    if journal.officer_user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Jurnal ini bukan milik akun kelas Anda.")
+
+    officer_period = db.query(ClassOfficerPeriod).filter(
+        ClassOfficerPeriod.class_id == journal.class_id,
+        ClassOfficerPeriod.user_id == current_user.id,
+        ClassOfficerPeriod.start_date <= journal.journal_date,
+        (ClassOfficerPeriod.end_date.is_(None))
+        | (ClassOfficerPeriod.end_date >= journal.journal_date),
+    ).first()
+    if officer_period is None:
+        raise HTTPException(status_code=403, detail="Akun ini bukan petugas kelas pada tanggal jurnal.")
+
+    prepared = []
+    day_name = journal.journal_date.strftime("%A")
+    for entry in data.entries:
+        slot = db.query(ScheduleSlot).filter(
+            ScheduleSlot.id == entry.slot_id,
+            ScheduleSlot.class_id == journal.class_id,
+            ScheduleSlot.day_of_week == day_name,
+            ScheduleSlot.slot_type == "LESSON",
+            ScheduleSlot.jp_number.is_not(None),
+        ).first()
+        if slot is None:
+            raise HTTPException(status_code=400, detail="JP harus berasal dari jadwal pelajaran kelas pada tanggal jurnal.")
+
+        existing = db.query(JournalSessionSlot).join(
+            JournalSession, JournalSession.id == JournalSessionSlot.session_id
+        ).filter(
+            JournalSession.journal_id == journal.id,
+            JournalSessionSlot.slot_id == slot.id,
+        ).first()
+        if existing is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"JP {slot.jp_number} sudah diisi dan terkunci oleh pengisi pertama.",
+            )
+
+        subject_assignment = db.query(ScheduleSubjectAssignment).filter(
+            ScheduleSubjectAssignment.slot_id == slot.id
+        ).first()
+        teacher_assignment = db.query(ScheduleTeacherAssignment).filter(
+            ScheduleTeacherAssignment.slot_id == slot.id
+        ).first()
+        if subject_assignment is None or teacher_assignment is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Mapel atau guru JP {slot.jp_number} belum diatur admin.",
+            )
+        teacher = db.query(User).filter(
+            User.id == teacher_assignment.teacher_id,
+            User.role == "teacher",
+            User.is_active.is_(True),
+        ).first()
+        subject = db.query(Subject).filter(
+            Subject.id == subject_assignment.subject_id
+        ).first()
+        if teacher is None or subject is None:
+            raise HTTPException(status_code=400, detail=f"Data guru atau mapel JP {slot.jp_number} tidak valid.")
+
+        start_time = entry.actual_start_time or slot.start_time
+        end_time = entry.actual_end_time or slot.end_time
+        if datetime.strptime(end_time, "%H:%M") <= datetime.strptime(start_time, "%H:%M"):
+            raise HTTPException(status_code=400, detail=f"Waktu JP {slot.jp_number} tidak valid.")
+        if (
+            start_time < slot.start_time
+            or end_time > slot.end_time
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Waktu JP {slot.jp_number} tidak boleh melewati batas jadwal {slot.start_time}-{slot.end_time}.",
+            )
+        prepared.append((slot, subject, teacher, entry.material.strip(), start_time, end_time))
+
+    created = []
+    for slot, subject, teacher, material, start_time, end_time in prepared:
+        session = JournalSession(
+            journal_id=journal.id,
+            subject_id=subject.id,
+            teacher_id=teacher.id,
+            material=material,
+            actual_start_time=start_time,
+            actual_end_time=end_time,
+        )
+        db.add(session)
+        db.flush()
+        db.add(JournalSessionSlot(session_id=session.id, slot_id=slot.id))
+        created.append(session)
+        add_audit_log(
+            db, current_user.id, "SESSION_CREATED_BY_CLASS", "DailyJournal",
+            journal.id,
+            f"Akun kelas mengisi JP {slot.jp_number}; guru terjadwal: {teacher.full_name}.",
+        )
+
+    db.commit()
+    return [build_journal_session_response(db, session) for session in created]
 
 
 @app.get(
@@ -2414,23 +3057,46 @@ def create_class_attendance_batch(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    if current_user.id != data.teacher_id:
-        raise HTTPException(status_code=403, detail="Token login harus milik guru pengajar sesi ini.")
     session = db.query(JournalSession).filter(JournalSession.id == session_id).first()
     if session is None:
         raise HTTPException(status_code=404, detail="Sesi pembelajaran tidak ditemukan.")
     journal = db.query(DailyJournal).filter(DailyJournal.id == session.journal_id).first()
     if journal.status != "DRAFT":
-        raise HTTPException(status_code=400, detail="Absensi hanya dapat diisi saat jurnal berstatus DRAFT.")
-    if session.teacher_id != data.teacher_id:
-        raise HTTPException(status_code=403, detail="Hanya guru pengajar sesi ini yang boleh mengisi absensi.")
+        raise HTTPException(status_code=409, detail="Absensi hanya dapat diisi saat jurnal berstatus DRAFT.")
+    if not data.confirmed:
+        raise HTTPException(
+            status_code=400,
+            detail="Konfirmasi wajib: pastikan seluruh nomor absen sudah diperiksa; nomor yang tidak dicantumkan akan dianggap hadir.",
+        )
+    if data.teacher_id != session.teacher_id:
+        raise HTTPException(status_code=400, detail="Identitas guru harus sesuai guru terjadwal pada sesi ini.")
+
     teacher = db.query(User).filter(
-        User.id == data.teacher_id,
+        User.id == session.teacher_id,
         User.role == "teacher",
         User.is_active.is_(True),
     ).first()
     if teacher is None:
-        raise HTTPException(status_code=403, detail="Akun pengisi harus guru yang aktif.")
+        raise HTTPException(status_code=403, detail="Guru terjadwal tidak aktif atau tidak valid.")
+
+    if current_user.role == "teacher":
+        if current_user.id != session.teacher_id:
+            raise HTTPException(status_code=403, detail="Hanya guru pengajar sesi ini yang boleh mengisi absensi.")
+    elif current_user.role == "class_officer":
+        if journal.officer_user_id != current_user.id:
+            raise HTTPException(status_code=403, detail="Akun kelas ini bukan pemilik jurnal.")
+        officer_period = db.query(ClassOfficerPeriod.id).filter(
+            ClassOfficerPeriod.class_id == journal.class_id,
+            ClassOfficerPeriod.user_id == current_user.id,
+            ClassOfficerPeriod.start_date <= journal.journal_date,
+            (ClassOfficerPeriod.end_date.is_(None))
+            | (ClassOfficerPeriod.end_date >= journal.journal_date),
+        ).first()
+        if officer_period is None:
+            raise HTTPException(status_code=403, detail="Akun ini bukan petugas kelas pada tanggal jurnal.")
+    else:
+        raise HTTPException(status_code=403, detail="Hanya guru pengajar atau akun kelas yang dapat mengisi absensi.")
+
     session_slot = db.query(JournalSessionSlot).filter(
         JournalSessionSlot.session_id == session_id,
         JournalSessionSlot.slot_id == data.slot_id,
@@ -2444,46 +3110,186 @@ def create_class_attendance_batch(
             ClassRosterNumber.is_active.is_(True),
         ).all()
     }
-    submitted_numbers = {item.attendance_number for item in data.records}
     if not active_numbers:
         raise HTTPException(status_code=400, detail="Daftar nomor absen kelas belum dikonfigurasi.")
-    invalid_numbers = submitted_numbers - active_numbers
+
+    exceptions = {
+        item.attendance_number: item.attendance_status for item in data.records
+    }
+    invalid_numbers = set(exceptions) - active_numbers
     if invalid_numbers:
         raise HTTPException(
             status_code=400,
             detail=f"Nomor absen tidak terdaftar di kelas: {', '.join(map(str, sorted(invalid_numbers)))}.",
         )
 
-    existing_numbers = {
-        row.attendance_number for row in db.query(ClassAttendanceRecord).filter(
-            ClassAttendanceRecord.session_id == session_id,
-            ClassAttendanceRecord.slot_id == data.slot_id,
-            ClassAttendanceRecord.attendance_number.in_(submitted_numbers),
-        ).all()
-    }
-    if existing_numbers:
-        raise HTTPException(status_code=409, detail="Sebagian nomor absen sudah dicatat untuk JP ini.")
+    existing_records = db.query(ClassAttendanceRecord).filter(
+        ClassAttendanceRecord.session_id == session_id,
+        ClassAttendanceRecord.slot_id == data.slot_id,
+    ).first()
+    legacy_records = db.query(AttendanceRecord).filter(
+        AttendanceRecord.session_id == session_id,
+        AttendanceRecord.slot_id == data.slot_id,
+    ).first()
+    if existing_records is not None or legacy_records is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="Absensi JP ini sudah dikonfirmasi dan terkunci oleh pengisi pertama.",
+        )
 
+    # Semua nomor disimpan: pengecualian memakai status yang dipilih, sisanya HADIR.
     records = [
         ClassAttendanceRecord(
             session_id=session_id,
             slot_id=data.slot_id,
             class_id=journal.class_id,
-            attendance_number=item.attendance_number,
-            teacher_id=data.teacher_id,
-            attendance_status=item.attendance_status,
+            attendance_number=number,
+            teacher_id=session.teacher_id,
+            attendance_status=exceptions.get(number, "PRESENT"),
         )
-        for item in data.records
+        for number in sorted(active_numbers)
     ]
     db.add_all(records)
     add_audit_log(
-        db, current_user.id, "CLASS_ATTENDANCE_RECORDED", "DailyJournal",
-        journal.id, f"Absensi nomor absen {len(records)} siswa dicatat.",
+        db, current_user.id, "CLASS_ATTENDANCE_CONFIRMED", "DailyJournal",
+        journal.id,
+        f"Absensi JP {db.query(ScheduleSlot).filter(ScheduleSlot.id == data.slot_id).first().jp_number} dikonfirmasi; {len(exceptions)} pengecualian, {len(records) - len(exceptions)} hadir.",
     )
     db.commit()
     for row in records:
         db.refresh(row)
     return [build_class_attendance_response(db, row) for row in records]
+
+
+@app.post(
+    "/journal-sessions/{session_id}/class-attendance/combined",
+    response_model=list[ClassAttendanceRecordResponse],
+    status_code=status.HTTP_201_CREATED,
+    tags=["Attendance"],
+    dependencies=[Depends(require_roles("teacher"))],
+)
+def create_combined_session_attendance(
+    session_id: int,
+    data: ClassAttendanceSessionBatchCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Konfirmasi absensi satu kali untuk seluruh JP dalam sesi gabungan."""
+    session = db.query(JournalSession).filter(JournalSession.id == session_id).first()
+    if session is None:
+        raise HTTPException(status_code=404, detail="Sesi pembelajaran tidak ditemukan.")
+    if session.teacher_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Hanya guru pengajar sesi ini yang boleh mengisi absensi.")
+
+    journal = db.query(DailyJournal).filter(DailyJournal.id == session.journal_id).first()
+    if journal is None:
+        raise HTTPException(status_code=404, detail="Jurnal tidak ditemukan.")
+    if journal.status != "DRAFT":
+        raise HTTPException(status_code=409, detail="Absensi hanya dapat diisi saat jurnal berstatus DRAFT.")
+    if not data.confirmed:
+        raise HTTPException(status_code=400, detail="Konfirmasi wajib sebelum menyimpan absensi.")
+
+    slots = db.query(JournalSessionSlot).filter(
+        JournalSessionSlot.session_id == session_id
+    ).all()
+    if not slots:
+        raise HTTPException(status_code=409, detail="Sesi ini belum memiliki JP yang terhubung.")
+
+    active_numbers = {
+        row.attendance_number for row in db.query(ClassRosterNumber).filter(
+            ClassRosterNumber.class_id == journal.class_id,
+            ClassRosterNumber.is_active.is_(True),
+        ).all()
+    }
+    if not active_numbers:
+        raise HTTPException(status_code=400, detail="Daftar nomor absen kelas belum dikonfigurasi.")
+
+    exceptions = {item.attendance_number: item.attendance_status for item in data.records}
+    invalid_numbers = set(exceptions) - active_numbers
+    if invalid_numbers:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Nomor absen tidak terdaftar di kelas: {', '.join(map(str, sorted(invalid_numbers)))}.",
+        )
+
+    slot_ids = [link.slot_id for link in slots]
+    existing = db.query(ClassAttendanceRecord).filter(
+        ClassAttendanceRecord.session_id == session_id,
+        ClassAttendanceRecord.slot_id.in_(slot_ids),
+    ).first()
+    legacy = db.query(AttendanceRecord).filter(
+        AttendanceRecord.session_id == session_id,
+        AttendanceRecord.slot_id.in_(slot_ids),
+    ).first()
+    if existing is not None or legacy is not None:
+        raise HTTPException(status_code=409, detail="Absensi sesi ini sudah pernah dikonfirmasi dan terkunci.")
+
+    records = [
+        ClassAttendanceRecord(
+            session_id=session_id,
+            slot_id=slot_id,
+            class_id=journal.class_id,
+            attendance_number=number,
+            teacher_id=current_user.id,
+            attendance_status=exceptions.get(number, "PRESENT"),
+        )
+        for slot_id in slot_ids
+        for number in sorted(active_numbers)
+    ]
+    try:
+        db.add_all(records)
+        add_audit_log(
+            db, current_user.id, "COMBINED_CLASS_ATTENDANCE_CONFIRMED",
+            "JournalSession", session_id,
+            f"Absensi sesi gabungan JP {', '.join(str(db.query(ScheduleSlot).filter(ScheduleSlot.id == slot_id).first().jp_number) for slot_id in slot_ids)} dikonfirmasi; {len(active_numbers)} siswa per JP.",
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    for record in records:
+        db.refresh(record)
+    return [build_class_attendance_response(db, record) for record in records]
+
+
+@app.put(
+    "/class-attendance/{record_id}",
+    response_model=ClassAttendanceRecordResponse,
+    tags=["Attendance"],
+    dependencies=[Depends(require_roles("admin"))],
+)
+def correct_class_attendance_record(
+    record_id: int,
+    data: ClassAttendanceRecordUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    record = db.query(ClassAttendanceRecord).filter(
+        ClassAttendanceRecord.id == record_id
+    ).first()
+    if record is None:
+        raise HTTPException(status_code=404, detail="Catatan absensi tidak ditemukan.")
+    session = db.query(JournalSession).filter(
+        JournalSession.id == record.session_id
+    ).first()
+    journal = db.query(DailyJournal).filter(
+        DailyJournal.id == session.journal_id
+    ).first()
+    if journal.status != "DRAFT":
+        raise HTTPException(
+            status_code=409,
+            detail="Koreksi admin hanya dapat dilakukan pada jurnal yang masih Draft atau sudah dibuka untuk perbaikan.",
+        )
+    old_status = record.attendance_status
+    record.attendance_status = data.attendance_status
+    add_audit_log(
+        db, current_user.id, "CLASS_ATTENDANCE_ADMIN_CORRECTED",
+        "DailyJournal", journal.id,
+        f"Admin mengoreksi nomor {record.attendance_number} JP {record.slot_id}: {old_status} menjadi {data.attendance_status}.",
+    )
+    db.commit()
+    db.refresh(record)
+    return build_class_attendance_response(db, record)
 
 
 @app.get(
@@ -2587,15 +3393,27 @@ def update_journal_session(
     session = db.query(JournalSession).filter(JournalSession.id == session_id).first()
     if session is None:
         raise HTTPException(status_code=404, detail="Sesi tidak ditemukan.")
-    if current_user.id != session.teacher_id:
-        raise HTTPException(status_code=403, detail="Hanya guru pengajar sesi ini yang dapat memperbaiki.")
+    if current_user.role != "admin":
+        raise HTTPException(
+            status_code=403,
+            detail="JP yang sudah diisi terkunci; hanya admin yang dapat melakukan koreksi.",
+        )
     journal = db.query(DailyJournal).filter(DailyJournal.id == session.journal_id).first()
     if journal.status != "DRAFT":
-        raise HTTPException(status_code=400, detail="Sesi hanya dapat diperbaiki saat jurnal DRAFT.")
+        raise HTTPException(status_code=409, detail="Koreksi hanya dapat dilakukan saat jurnal masih Draft.")
+    previous = {
+        "material": session.material,
+        "actual_start_time": session.actual_start_time,
+        "actual_end_time": session.actual_end_time,
+    }
     session.material = data.material.strip()
     session.actual_start_time = data.actual_start_time
     session.actual_end_time = data.actual_end_time
-    add_audit_log(db, current_user.id, "SESSION_UPDATED", "DailyJournal", journal.id, "Materi atau waktu aktual sesi diperbarui.")
+    add_audit_log(
+        db, current_user.id, "SESSION_ADMIN_CORRECTED", "DailyJournal",
+        journal.id,
+        f"Admin mengoreksi sesi {session.id}; sebelum={json.dumps(previous, ensure_ascii=False)}; sesudah={json.dumps(data.model_dump(), ensure_ascii=False)}.",
+    )
     db.commit()
     db.refresh(session)
     return build_journal_session_response(db, session)
@@ -2700,6 +3518,14 @@ def submit_daily_journal(
             JournalSessionSlot.session_id == session.id
         ).all()
         for link in links:
+            if not (session.material or "").strip():
+                slot = db.query(ScheduleSlot).filter(
+                    ScheduleSlot.id == link.slot_id
+                ).first()
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Materi JP {slot.jp_number} belum diisi.",
+                )
             if active_roster_numbers:
                 attendance_numbers = {
                     row.attendance_number for row in db.query(ClassAttendanceRecord).filter(
@@ -2732,6 +3558,15 @@ def submit_daily_journal(
         JournalReview.decision == "REQUEST_REVISION",
     ).first()
     is_resubmission = previous_revision is not None
+    submitted_now = datetime.now(SCHOOL_TIMEZONE)
+    journal.submitted_at = submitted_now.replace(tzinfo=None)
+    journal.is_late = (
+        submitted_now.date() > journal.journal_date
+        or (
+            submitted_now.date() == journal.journal_date
+            and submitted_now.time().replace(tzinfo=None) > DAILY_REPORT_CUTOFF
+        )
+    )
     journal.status = "RESUBMITTED" if is_resubmission else "SUBMITTED"
 
     classroom = db.query(Classroom).filter(Classroom.id == journal.class_id).first()
@@ -2772,6 +3607,14 @@ def create_duty_roster(
     teacher = db.query(User).filter(User.id == data.teacher_user_id).first()
     if teacher is None or teacher.role != "teacher" or not teacher.is_active:
         raise HTTPException(status_code=400, detail="Guru piket harus menggunakan akun guru aktif.")
+    duty_count = db.query(DutyRoster).filter(
+        DutyRoster.duty_date == data.duty_date,
+    ).count()
+    if duty_count >= 2:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Maksimal dua guru piket dapat ditugaskan pada satu tanggal.",
+        )
     existing = db.query(DutyRoster).filter(
         DutyRoster.duty_date == data.duty_date,
         DutyRoster.teacher_user_id == data.teacher_user_id,
@@ -2878,7 +3721,10 @@ def review_daily_journal(
     ).first()
     if duty is None:
         raise HTTPException(status_code=403, detail="Guru tidak terdaftar sebagai petugas piket pada tanggal jurnal.")
-    status_by_decision = {"APPROVE": "APPROVED", "REQUEST_REVISION": "REVISION_REQUIRED", "REJECT": "REJECTED"}
+    status_by_decision = {
+        "APPROVE": "APPROVED",
+        "REQUEST_REVISION": "REVISION_REQUIRED",
+    }
     journal.status = status_by_decision[data.decision]
     review = JournalReview(journal_id=journal_id, reviewer_user_id=reviewer.id, decision=data.decision, notes=data.notes.strip() if data.notes else None)
     db.add(review)
@@ -2886,7 +3732,6 @@ def review_daily_journal(
     notification_details = {
         "APPROVE": ("JOURNAL_APPROVED", "Jurnal disetujui", "Jurnal kelas ini telah disetujui oleh guru piket."),
         "REQUEST_REVISION": ("REVISION_REQUESTED", "Jurnal perlu diperbaiki", "Guru piket meminta perbaikan pada jurnal ini."),
-        "REJECT": ("JOURNAL_REJECTED", "Jurnal ditolak", "Jurnal kelas ini ditolak oleh guru piket."),
     }
     notification_type, notification_title, notification_message = notification_details[data.decision]
     if data.notes:

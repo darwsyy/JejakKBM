@@ -112,7 +112,7 @@ def _add_backend_import_path() -> None:
 
 
 def initialize_database() -> None:
-    """Buat tabel awal dan tambahkan kolom auth yang mungkin belum ada."""
+    """Buat tabel awal dan tambahkan kolom auth/cutoff tanpa menghapus data lama."""
     _add_backend_import_path()
     from sqlalchemy import inspect, text
 
@@ -122,6 +122,9 @@ def initialize_database() -> None:
     Base.metadata.create_all(bind=engine)
     user_columns = {
         column["name"] for column in inspect(engine).get_columns("users")
+    }
+    journal_columns = {
+        column["name"] for column in inspect(engine).get_columns("daily_journals")
     }
     with engine.begin() as connection:
         if "password_hash" not in user_columns:
@@ -133,6 +136,17 @@ def initialize_database() -> None:
                 text(
                     "ALTER TABLE users ADD COLUMN "
                     "token_version INTEGER NOT NULL DEFAULT 0"
+                )
+            )
+        if "submitted_at" not in journal_columns:
+            connection.execute(
+                text("ALTER TABLE daily_journals ADD COLUMN submitted_at DATETIME")
+            )
+        if "is_late" not in journal_columns:
+            connection.execute(
+                text(
+                    "ALTER TABLE daily_journals ADD COLUMN "
+                    "is_late BOOLEAN NOT NULL DEFAULT 0"
                 )
             )
     logging.info("Database siap: %s", engine.url.database)

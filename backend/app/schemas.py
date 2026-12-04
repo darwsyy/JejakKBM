@@ -4,6 +4,22 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
+SCHOOL_JP_TIMES = {
+    1: ("07:00", "07:45"),
+    2: ("07:45", "08:30"),
+    3: ("08:30", "09:15"),
+    4: ("09:15", "10:00"),
+    5: ("10:15", "11:00"),
+    6: ("11:00", "11:45"),
+    7: ("11:45", "12:30"),
+    8: ("13:00", "13:40"),
+    9: ("13:40", "14:20"),
+    10: ("14:20", "15:00"),
+    11: ("15:00", "15:40"),
+}
+FIXED_BREAK_TIMES = {("10:00", "10:15"), ("12:30", "13:00")}
+
+
 class UserCreate(BaseModel):
     username: str = Field(min_length=3, max_length=50)
     full_name: str = Field(min_length=2, max_length=100)
@@ -30,7 +46,7 @@ class ClassroomCreate(BaseModel):
 
 
 class ClassroomWithOfficerCreate(ClassroomCreate):
-    officer_full_name: str = Field(min_length=2, max_length=100)
+    officer_full_name: str | None = Field(default=None, min_length=2, max_length=100)
     officer_password: str = Field(min_length=8, max_length=128)
     roster_size: int = Field(default=40, ge=1, le=60)
 
@@ -64,7 +80,7 @@ class ScheduleSlotData(BaseModel):
         "Friday", "Saturday", "Sunday",
     ]
     slot_order: int = Field(ge=1)
-    jp_number: int | None = Field(default=None, ge=1)
+    jp_number: int | None = Field(default=None, ge=1, le=11)
     start_time: str = Field(pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
     end_time: str = Field(pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
     slot_type: Literal[
@@ -85,8 +101,17 @@ class ScheduleSlotData(BaseModel):
 
         if self.jp_number is not None:
             duration = (end - start).total_seconds() / 60
-            if duration != 45:
-                raise ValueError("Slot yang memiliki nomor JP harus berdurasi 45 menit.")
+            expected_duration = 45 if self.jp_number <= 7 else 40
+            if duration != expected_duration:
+                raise ValueError(
+                    f"JP {self.jp_number} harus berdurasi {expected_duration} menit."
+                )
+
+        if self.slot_type == "BREAK":
+            if self.jp_number is not None or (self.start_time, self.end_time) not in FIXED_BREAK_TIMES:
+                raise ValueError(
+                    "Istirahat merupakan slot tetap 10:00-10:15 atau 12:30-13:00, tanpa nomor JP."
+                )
 
         return self
 
@@ -111,23 +136,25 @@ class ScheduleWeekUpdate(BaseModel):
     @model_validator(mode="after")
     def validate_special_school_slots(self):
         for slot in self.slots:
-            if slot.day_of_week == "Monday" and slot.jp_number == 1:
-                if (
-                    slot.slot_type != "ASSEMBLY"
-                    or slot.start_time != "07:00"
-                    or slot.end_time != "07:45"
-                ):
-                    raise ValueError(
-                        "Senin JP 1 wajib berupa Apel (07:00-07:45)."
-                    )
-            if (
-                slot.day_of_week == "Friday"
-                and slot.jp_number in (1, 2)
-                and slot.slot_type != "COCURRICULAR"
-            ):
+            if slot.slot_type not in {"LESSON", "FREE"}:
                 raise ValueError(
-                    "Jumat JP 1 dan JP 2 wajib bertipe Kokurikuler."
+                    "Jadwal kelas hanya menerima slot Pelajaran atau Kosong."
                 )
+            if slot.jp_number is None:
+                raise ValueError("Setiap slot kelas wajib memiliki nomor JP.")
+            if slot.slot_order != slot.jp_number:
+                raise ValueError("Urutan slot harus sama dengan nomor JP.")
+            if slot.jp_number is not None:
+                expected = SCHOOL_JP_TIMES[slot.jp_number]
+                if (slot.start_time, slot.end_time) != expected:
+                    raise ValueError(
+                        f"{slot.day_of_week} JP {slot.jp_number} wajib pukul "
+                        f"{expected[0]}-{expected[1]}."
+                    )
+            if slot.day_of_week == "Monday" and slot.jp_number == 1:
+                raise ValueError("Senin JP 1 dicadangkan untuk Apel sistem.")
+            if slot.day_of_week == "Friday" and slot.jp_number in (1, 2):
+                raise ValueError("Jumat JP 1-2 dicadangkan untuk Kokurikuler sistem.")
         return self
 
 
@@ -138,9 +165,20 @@ class ScheduleTeacherResponse(BaseModel):
     username: str
 
 
-class ScheduleSlotResponse(ScheduleSlotData):
+class ScheduleSlotResponse(BaseModel):
+    """Read model deliberately tolerant of legacy schedule rows.
+
+    New writes are validated by ScheduleSlotData/ScheduleWeekUpdate. Reads must
+    still expose historical rows so an administrator can repair them in the UI.
+    """
     id: int
     class_id: int
+    day_of_week: str
+    slot_order: int
+    jp_number: int | None
+    start_time: str
+    end_time: str
+    slot_type: str
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -187,13 +225,53 @@ class ClassAttendanceBatchItem(BaseModel):
 class ClassAttendanceBatchCreate(BaseModel):
     slot_id: int = Field(ge=1)
     teacher_id: int = Field(ge=1)
-    records: list[ClassAttendanceBatchItem] = Field(min_length=1)
+    confirmed: bool = False
+    records: list[ClassAttendanceBatchItem] = Field(default_factory=list, max_length=60)
 
     @model_validator(mode="after")
     def validate_unique_numbers(self):
         numbers = [item.attendance_number for item in self.records]
         if len(numbers) != len(set(numbers)):
             raise ValueError("Nomor absen tidak boleh duplikat dalam satu pengiriman.")
+        return self
+
+
+class ClassAttendanceSessionBatchCreate(BaseModel):
+    confirmed: bool = False
+    records: list[ClassAttendanceBatchItem] = Field(default_factory=list, max_length=60)
+
+    @model_validator(mode="after")
+    def validate_unique_numbers(self):
+        numbers = [item.attendance_number for item in self.records]
+        if len(numbers) != len(set(numbers)):
+            raise ValueError("Nomor absen tidak boleh duplikat dalam satu pengiriman.")
+        return self
+
+
+class ClassJournalEntryItem(BaseModel):
+    slot_id: int = Field(ge=1)
+    material: str = Field(min_length=3, max_length=1000)
+    actual_start_time: str | None = Field(default=None, pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
+    actual_end_time: str | None = Field(default=None, pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
+
+    @model_validator(mode="after")
+    def validate_actual_times(self):
+        if (self.actual_start_time is None) != (self.actual_end_time is None):
+            raise ValueError("Jam mulai dan selesai harus diisi berpasangan.")
+        if self.actual_start_time and self.actual_end_time:
+            if datetime.strptime(self.actual_end_time, "%H:%M") <= datetime.strptime(self.actual_start_time, "%H:%M"):
+                raise ValueError("Jam selesai harus setelah jam mulai.")
+        return self
+
+
+class ClassJournalEntryBatchCreate(BaseModel):
+    entries: list[ClassJournalEntryItem] = Field(min_length=1, max_length=11)
+
+    @model_validator(mode="after")
+    def validate_unique_slots(self):
+        slot_ids = [item.slot_id for item in self.entries]
+        if len(slot_ids) != len(set(slot_ids)):
+            raise ValueError("JP yang sama tidak boleh dikirim lebih dari sekali.")
         return self
 
 
@@ -208,6 +286,10 @@ class ClassAttendanceRecordResponse(BaseModel):
     teacher_name: str
     attendance_status: Literal["PRESENT", "SICK", "PERMITTED", "DISPENSED", "ABSENT"]
     recorded_at: datetime
+
+
+class ClassAttendanceRecordUpdate(BaseModel):
+    attendance_status: Literal["PRESENT", "SICK", "PERMITTED", "DISPENSED", "ABSENT"]
 
 
 class StudentCreate(BaseModel):
@@ -285,8 +367,21 @@ class DailyJournalResponse(BaseModel):
     journal_date: date
     officer_user_id: int
     status: Literal["DRAFT", "SUBMITTED", "UNDER_REVIEW", "REVISION_REQUIRED", "RESUBMITTED", "APPROVED", "REJECTED"]
+    submitted_at: datetime | None = None
+    is_late: bool = False
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class DailyCutoffReportResponse(BaseModel):
+    report_date: date
+    generated_at: datetime
+    total_classes: int
+    submitted_count: int
+    late_count: int
+    missing_classes: list[str]
+    status_counts: dict[str, int]
+    classes: list[dict]
 
 
 class TeacherCurrentSessionCreate(BaseModel):
@@ -382,13 +477,13 @@ class JournalSubmitRequest(BaseModel):
 
 class JournalReviewCreate(BaseModel):
     reviewer_user_id: int = Field(ge=1)
-    decision: Literal["APPROVE", "REQUEST_REVISION", "REJECT"]
+    decision: Literal["APPROVE", "REQUEST_REVISION"]
     notes: str | None = Field(default=None, max_length=1000)
 
     @model_validator(mode="after")
     def validate_notes(self):
-        if self.decision in ("REQUEST_REVISION", "REJECT") and not (self.notes or "").strip():
-            raise ValueError("Catatan wajib diisi untuk revisi atau penolakan.")
+        if self.decision == "REQUEST_REVISION" and not (self.notes or "").strip():
+            raise ValueError("Catatan wajib diisi untuk revisi.")
         return self
 
 
@@ -501,7 +596,7 @@ class AdminBootstrap(BaseModel):
 
 
 class LoginRequest(BaseModel):
-    username: str = Field(min_length=3, max_length=50)
+    username: str = Field(min_length=2, max_length=50, description="Username admin, nama kelas, atau kode guru")
     password: str = Field(min_length=1, max_length=128)
 
 

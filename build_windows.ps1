@@ -12,10 +12,6 @@ if (-not (Test-Path $python) -or -not (Test-Path $flet)) {
 if ($LASTEXITCODE -ne 0) { throw "Instalasi dependency build gagal." }
 
 $env:PYTHONPATH = Join-Path $PSScriptRoot "backend"
-$tzdataPath = & $python -c "import pathlib, tzdata; print(pathlib.Path(tzdata.__file__).parent)"
-if ($LASTEXITCODE -ne 0) { throw "Paket tzdata tidak ditemukan." }
-$tzdataData = "$($tzdataPath);tzdata"
-
 Remove-Item -Recurse -Force (Join-Path $PSScriptRoot "build\JejakKBM"), (Join-Path $PSScriptRoot "dist\JejakKBM") -ErrorAction SilentlyContinue
 Remove-Item -Force (Join-Path $PSScriptRoot "JejakKBM.spec") -ErrorAction SilentlyContinue
 
@@ -34,8 +30,7 @@ $arguments = @(
     "--hidden-import", "app.schemas",
     "--hidden-import", "app.auth",
     "--hidden-import", "app.database",
-    "--hidden-import", "tzdata",
-    "--add-data", $tzdataData,
+    "--pyinstaller-build-args=--exclude-module=tzdata",
     "--yes"
 )
 

@@ -1,4 +1,4 @@
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, String, UniqueConstraint, func
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -179,6 +179,36 @@ class DailyJournal(Base):
     journal_date: Mapped[object] = mapped_column(Date, nullable=False)
     officer_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
     status: Mapped[str] = mapped_column(String(20), default="DRAFT", nullable=False)
+    submitted_at: Mapped[object | None] = mapped_column(DateTime, nullable=True)
+    is_late: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+
+
+class DailyCutoffReport(Base):
+    __tablename__ = "daily_cutoff_reports"
+    __table_args__ = (
+        UniqueConstraint("report_date", name="unique_daily_cutoff_report_date"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+    report_date: Mapped[object] = mapped_column(Date, nullable=False)
+    generated_at: Mapped[object] = mapped_column(DateTime, nullable=False)
+    total_classes: Mapped[int] = mapped_column(nullable=False)
+    submitted_count: Mapped[int] = mapped_column(nullable=False)
+    late_count: Mapped[int] = mapped_column(nullable=False)
+    snapshot_json: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class TeacherDailyConfirmation(Base):
+    __tablename__ = "teacher_daily_confirmations"
+    __table_args__ = (
+        UniqueConstraint("teacher_id", "confirmation_date", name="unique_teacher_daily_confirmation"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+    teacher_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
+    confirmation_date: Mapped[object] = mapped_column(Date, nullable=False)
+    confirmed_at: Mapped[object] = mapped_column(DateTime, nullable=False)
+    session_ids_json: Mapped[str] = mapped_column(Text, nullable=False)
 
 
 class JournalSession(Base):
