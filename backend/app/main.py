@@ -285,6 +285,7 @@ def ensure_class_roster_access(db: Session, class_id: int, user: User) -> None:
         ).filter(
             ScheduleSlot.class_id == class_id,
             ScheduleSlot.day_of_week == today_wib.strftime("%A"),
+            ScheduleSlot.is_active.is_(True),
             ScheduleTeacherAssignment.teacher_id == user.id,
         ).first()
         if assignment:
@@ -883,6 +884,7 @@ def check_schedule_overlap(
     query = db.query(ScheduleSlot).filter(
         ScheduleSlot.class_id == class_id,
         ScheduleSlot.day_of_week == day_of_week,
+        ScheduleSlot.is_active.is_(True),
         ScheduleSlot.start_time < end_time,
         ScheduleSlot.end_time > start_time,
     )
@@ -950,7 +952,10 @@ def get_schedule_slots(
             detail="Kelas tidak ditemukan.",
         )
 
-    query = db.query(ScheduleSlot).filter(ScheduleSlot.class_id == class_id)
+    query = db.query(ScheduleSlot).filter(
+        ScheduleSlot.class_id == class_id,
+        ScheduleSlot.is_active.is_(True),
+    )
     if day is not None:
         valid_days = [
             "Monday", "Tuesday", "Wednesday", "Thursday",
@@ -980,7 +985,8 @@ def get_schedule_week(class_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Kelas tidak ditemukan.")
 
     slots = db.query(ScheduleSlot).filter(
-        ScheduleSlot.class_id == class_id
+        ScheduleSlot.class_id == class_id,
+        ScheduleSlot.is_active.is_(True),
     ).order_by(ScheduleSlot.day_of_week, ScheduleSlot.slot_order).all()
     slot_ids = [slot.id for slot in slots]
     teacher_assignments = db.query(ScheduleTeacherAssignment).filter(
@@ -1035,7 +1041,8 @@ def save_schedule_week(
         raise HTTPException(status_code=404, detail="Kelas tidak ditemukan.")
 
     current_slots = db.query(ScheduleSlot).filter(
-        ScheduleSlot.class_id == class_id
+        ScheduleSlot.class_id == class_id,
+        ScheduleSlot.is_active.is_(True),
     ).all()
     current_by_id = {slot.id: slot for slot in current_slots}
     submitted_ids = [item.id for item in data.slots if item.id is not None]
@@ -1112,13 +1119,17 @@ def save_schedule_week(
     for slot_id in referenced_ids:
         old_slot = current_by_id[slot_id]
         new_item = submitted_by_id.get(slot_id)
+        if new_item is None:
+            # Slot yang dihapus dari jadwal aktif tetap disimpan sebagai arsip
+            # agar riwayat jurnal dan absensi tidak kehilangan relasi.
+            continue
         old_teacher = db.query(ScheduleTeacherAssignment).filter(
             ScheduleTeacherAssignment.slot_id == slot_id
         ).first()
         old_subject = db.query(ScheduleSubjectAssignment).filter(
             ScheduleSubjectAssignment.slot_id == slot_id
         ).first()
-        if new_item is None or any((
+        if any((
             old_slot.day_of_week != new_item.day_of_week,
             old_slot.slot_order != new_item.slot_order,
             old_slot.jp_number != new_item.jp_number,
@@ -1130,13 +1141,21 @@ def save_schedule_week(
         )):
             raise HTTPException(
                 status_code=409,
-                detail=f"Slot ID {slot_id} sudah dipakai jurnal dan tidak boleh diubah/dihapus.",
+                detail=(
+                    f"Slot ID {slot_id} sudah dipakai jurnal. Hapus slot itu "
+                    "dari jadwal aktif lalu buat slot baru jika ingin memindahkannya."
+                ),
             )
 
     try:
-        # Hapus slot yang dikeluarkan dari draft, setelah pemeriksaan riwayat.
+        # Slot yang sudah dipakai jurnal dinonaktifkan, bukan dihapus, supaya
+        # foreign key riwayat tetap valid. Slot lain tetap dihapus permanen.
         removed_ids = set(current_by_id) - set(submitted_ids)
-        for slot_id in removed_ids:
+        archived_ids = removed_ids & referenced_ids
+        deleted_ids = removed_ids - archived_ids
+        for slot_id in archived_ids:
+            current_by_id[slot_id].is_active = False
+        for slot_id in deleted_ids:
             for model in (ScheduleTeacherAssignment, ScheduleSubjectAssignment):
                 assignment = db.query(model).filter(model.slot_id == slot_id).first()
                 if assignment:
@@ -1188,7 +1207,11 @@ def save_schedule_week(
         db.rollback()
         raise
 
-    return {"saved_slots": len(saved_slots), "deleted_slots": len(removed_ids)}
+    return {
+        "saved_slots": len(saved_slots),
+        "deleted_slots": len(deleted_ids),
+        "archived_slots": len(archived_ids),
+    }
 
 
 @app.put(
@@ -1901,6 +1924,7 @@ def get_daily_schedule(
             ScheduleTeacherAssignment.teacher_id == current_user.id,
             ScheduleSlot.class_id == class_id,
             ScheduleSlot.day_of_week == selected_date.strftime("%A"),
+            ScheduleSlot.is_active.is_(True),
         ).first()
         is_duty = db.query(DutyRoster.id).filter(
             DutyRoster.teacher_user_id == current_user.id,
@@ -1912,10 +1936,15 @@ def get_daily_schedule(
         raise HTTPException(status_code=403, detail="Role tidak memiliki akses ke jadwal kelas.")
 
     day_name = selected_date.strftime("%A")
-    schedule_slots = db.query(ScheduleSlot).filter(
+    slot_query = db.query(ScheduleSlot).filter(
         ScheduleSlot.class_id == class_id,
         ScheduleSlot.day_of_week == day_name,
-    ).order_by(ScheduleSlot.slot_order).all()
+    )
+    # Tanggal yang sudah punya jurnal tetap menampilkan slot arsip agar
+    # riwayat kelas tidak berubah setelah jadwal aktif diedit.
+    if journal is None:
+        slot_query = slot_query.filter(ScheduleSlot.is_active.is_(True))
+    schedule_slots = slot_query.order_by(ScheduleSlot.slot_order).all()
     journal = db.query(DailyJournal).filter(
         DailyJournal.class_id == class_id,
         DailyJournal.journal_date == selected_date,
@@ -2000,6 +2029,7 @@ def get_teacher_daily_progress(
         ScheduleTeacherAssignment.teacher_id == current_user.id,
         ScheduleSlot.day_of_week == day_name,
         ScheduleSlot.slot_type == "LESSON",
+        ScheduleSlot.is_active.is_(True),
     ).order_by(ScheduleSlot.start_time, Classroom.name).all()
 
     roster_counts = {}
@@ -2130,6 +2160,7 @@ def confirm_teacher_daily_work(
         ScheduleTeacherAssignment.teacher_id == current_user.id,
         ScheduleSlot.day_of_week == day_name,
         ScheduleSlot.slot_type == "LESSON",
+        ScheduleSlot.is_active.is_(True),
     ).all()
     if not assignments:
         raise HTTPException(status_code=409, detail="Tidak ada tugas mengajar terjadwal pada tanggal ini.")
@@ -2230,6 +2261,7 @@ def get_teacher_current_schedule(
     ).filter(
         ScheduleTeacherAssignment.teacher_id == current_user.id,
         ScheduleSlot.day_of_week == day_name,
+        ScheduleSlot.is_active.is_(True),
     ).order_by(ScheduleSlot.start_time, Classroom.name).all()
 
     slots = []
@@ -2620,6 +2652,7 @@ def create_journal_session(
         ScheduleSlot.id.in_(data.slot_ids),
         ScheduleSlot.class_id == journal.class_id,
         ScheduleSlot.day_of_week == journal.journal_date.strftime("%A"),
+        ScheduleSlot.is_active.is_(True),
     ).all()
     if len(slots) != len(data.slot_ids):
         raise HTTPException(status_code=400, detail="Semua JP harus berasal dari jadwal kelas dan hari jurnal.")
@@ -3484,6 +3517,7 @@ def submit_daily_journal(
         ScheduleSlot.day_of_week == journal.journal_date.strftime("%A"),
         ScheduleSlot.slot_type == "LESSON",
         ScheduleSlot.jp_number.is_not(None),
+        ScheduleSlot.is_active.is_(True),
     ).all()
     sessions = db.query(JournalSession).filter(JournalSession.journal_id == journal_id).all()
     session_slot_ids = set()
@@ -3893,6 +3927,7 @@ def build_kbm_implementation_report(
         scheduled_slots = db.query(ScheduleSlot).filter(
             ScheduleSlot.class_id == classroom.id,
             ScheduleSlot.slot_type == "LESSON",
+            ScheduleSlot.is_active.is_(True),
         ).all()
         scheduled_by_weekday = {}
         for slot in scheduled_slots:
@@ -4510,6 +4545,7 @@ def get_class_dashboard(
             ScheduleTeacherAssignment.teacher_id == int(current_user.id),
             ScheduleSlot.class_id == class_id,
             ScheduleSlot.day_of_week == selected_date.strftime("%A"),
+            ScheduleSlot.is_active.is_(True),
         ).first()
         is_duty = db.query(DutyRoster.id).filter(
             DutyRoster.teacher_user_id == int(current_user.id),

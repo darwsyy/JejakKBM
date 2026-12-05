@@ -30,6 +30,7 @@ $arguments = @(
     "--hidden-import", "app.schemas",
     "--hidden-import", "app.auth",
     "--hidden-import", "app.database",
+    "--hidden-import", "server_runtime",
     "--pyinstaller-build-args=--exclude-module=tzdata",
     "--yes"
 )

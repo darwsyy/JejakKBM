@@ -1,17 +1,53 @@
 """Penghubung sederhana antara GUI Flet dan backend FastAPI."""
 
+import json
 import os
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
 
 
 DEFAULT_API_URL = "http://127.0.0.1:8000"
+CLIENT_CONFIG_FILENAME = "client_config.json"
+
+
+def get_client_config_path() -> Path:
+    """Lokasi konfigurasi client; dapat diarahkan lewat JEJAKKBM_CLIENT_CONFIG."""
+    override = os.getenv("JEJAKKBM_CLIENT_CONFIG")
+    if override:
+        return Path(override).expanduser()
+    local_app_data = os.getenv("LOCALAPPDATA")
+    base = (
+        Path(local_app_data)
+        if local_app_data
+        else Path.home() / "AppData" / "Local"
+    )
+    return base / "JejakKBM" / CLIENT_CONFIG_FILENAME
+
+
+def load_saved_api_url() -> str | None:
+    """Baca alamat server yang pernah disimpan dari layar login."""
+    try:
+        payload = json.loads(
+            get_client_config_path().read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return None
+    value = payload.get("api_url") if isinstance(payload, dict) else None
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
 
 
 def normalize_api_url(value: str | None = None) -> str:
     """Ambil dan validasi alamat dasar API tanpa mengunci konfigurasi saat import."""
-    candidate = (value or os.getenv("JEJAKKBM_API_URL") or DEFAULT_API_URL).strip()
+    candidate = (
+        value
+        or os.getenv("JEJAKKBM_API_URL")
+        or load_saved_api_url()
+        or DEFAULT_API_URL
+    ).strip()
     parsed = urlsplit(candidate)
     if (
         parsed.scheme not in {"http", "https"}
@@ -25,6 +61,20 @@ def normalize_api_url(value: str | None = None) -> str:
             "Alamat API harus berupa URL HTTP/HTTPS yang valid, tanpa kredensial, query, atau fragment."
         )
     return candidate.rstrip("/")
+
+
+def save_api_url(value: str) -> str:
+    """Simpan alamat server agar dipakai lagi pada peluncuran berikutnya."""
+    normalized = normalize_api_url(value)
+    config_path = get_client_config_path()
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = config_path.with_suffix(".tmp")
+    temporary_path.write_text(
+        json.dumps({"api_url": normalized}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    temporary_path.replace(config_path)
+    return normalized
 
 
 class ApiClient:

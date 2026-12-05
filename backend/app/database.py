@@ -20,10 +20,13 @@ engine = create_engine(
 
 
 @event.listens_for(engine, "connect")
-def enable_sqlite_foreign_keys(connection, _record):
-    """Aktifkan pemeriksaan relasi agar data terkait tidak terhapus sembarangan."""
+def configure_sqlite_connection(connection, _record):
+    """Aktifkan relasi dan WAL agar banyak client dapat membaca/menulis aman."""
     cursor = connection.cursor()
     cursor.execute("PRAGMA foreign_keys=ON")
+    cursor.execute("PRAGMA journal_mode=WAL")
+    cursor.execute("PRAGMA busy_timeout=5000")
+    cursor.execute("PRAGMA synchronous=NORMAL")
     cursor.close()
 
 

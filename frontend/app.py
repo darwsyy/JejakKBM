@@ -6,7 +6,7 @@ from pathlib import Path
 
 import flet as ft
 
-from frontend.api import ApiClient
+from frontend.api import ApiClient, save_api_url
 from frontend.schedule_excel import export_schedule_xlsx, import_schedule_xlsx
 
 
@@ -466,6 +466,54 @@ def main(page: ft.Page):
         password = field("Password", password=True)
         full_name = field("Nama lengkap (untuk admin pertama)")
         admin_password = field("Password admin pertama", password=True)
+        server_label = ft.Text(
+            f"Server: {api.base_url}",
+            size=12,
+            color=ft.Colors.GREY_700,
+            selectable=True,
+        )
+
+        def open_server_settings(_):
+            url_field = field("Alamat server", api.base_url, width=420)
+
+            def save_server(_):
+                if not url_field.value.strip():
+                    notify("Alamat server tidak boleh kosong.", True)
+                    return
+                try:
+                    normalized = save_api_url(url_field.value)
+                    api.set_base_url(normalized)
+                    page.pop_dialog()
+                    notify(f"Alamat server disimpan: {normalized}")
+                    show_login("Alamat server diperbarui. Silakan login.")
+                except Exception as error:
+                    notify(str(error), True)
+
+            page.show_dialog(
+                ft.AlertDialog(
+                    modal=True,
+                    title=ft.Text("Alamat server JejakKBM"),
+                    content=ft.Column(
+                        [
+                            ft.Text(
+                                "Isi alamat komputer server, misalnya "
+                                "http://192.168.1.10:8000. Alamat ini disimpan "
+                                "untuk peluncuran berikutnya."
+                            ),
+                            url_field,
+                        ],
+                        tight=True,
+                        spacing=12,
+                    ),
+                    actions=[
+                        ft.TextButton(
+                            "Batal", on_click=lambda _: page.pop_dialog()
+                        ),
+                        ft.TextButton("Simpan", on_click=save_server),
+                    ],
+                    actions_alignment=ft.MainAxisAlignment.END,
+                )
+            )
 
         def login(_):
             try:
@@ -500,6 +548,11 @@ def main(page: ft.Page):
                                     ft.Text(
                                         "Jurnal Kegiatan Belajar Mengajar Digital",
                                         color=ft.Colors.GREY_700,
+                                    ),
+                                    server_label,
+                                    ft.TextButton(
+                                        "Ubah alamat server",
+                                        on_click=open_server_settings,
                                     ),
                                     ft.Divider(color=ft.Colors.GREY_200),
                                     ft.Text(
@@ -2282,9 +2335,15 @@ def main(page: ft.Page):
                         f"/classes/{int(week_class.value)}/schedule-week",
                         payload,
                     )
+                    archived_count = int(result.get("archived_slots", 0))
                     notify(
                         f"Jadwal tersimpan: {result['saved_slots']} slot, "
                         f"{result['deleted_slots']} slot dihapus."
+                        + (
+                            f" {archived_count} slot lama diarsipkan karena "
+                            "sudah dipakai jurnal."
+                            if archived_count else ""
+                        )
                     )
                     week_dirty["value"] = False
                     week_class_cache.pop(str(week_class.value), None)

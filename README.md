@@ -18,11 +18,9 @@ Backend FastAPI dan database SQLite sudah tersedia. GUI aplikasi dibuat mengguna
 - Flet untuk GUI Python
 - FastAPI dan Uvicorn untuk backend API
 - HTTPX untuk mengirim request dari GUI ke backend
-- SQLite untuk database lokal
+- SQLite untuk database (lokal maupun server)
 - SQLAlchemy untuk menghubungkan backend Python dengan database
-- tzdata untuk zona waktu IANA `Asia/Jakarta` di Windows
 - openpyxl dan ReportLab untuk ekspor Excel/PDF
-- pytest untuk pengujian
 
 ## Persiapan Windows (PowerShell)
 
@@ -37,7 +35,7 @@ Jika environment sudah pernah dibuat, tidak perlu membuatnya lagi. **Aktivasi vi
 
 ## Build aplikasi Windows (EXE)
 
-Build desktop menggunakan Flet + PyInstaller. Backend FastAPI dijalankan otomatis di loopback saat aplikasi dibuka; pengguna tidak perlu menyalakan server lewat terminal.
+Build desktop menggunakan Flet + PyInstaller. EXE dapat dipakai sebagai aplikasi standalone (backend lokal otomatis) atau sebagai client yang terhubung ke satu server pusat. Server pusat dijalankan dari source dengan `server_runtime.py`, atau dari EXE yang sama memakai argumen `--server`.
 
 ```powershell
 & ".\.venv\Scripts\python.exe" -m pip install -r requirements-dev.txt
@@ -46,32 +44,23 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build_windows.ps1
 
 Hasil build berada di `dist/JejakKBM/JejakKBM.exe`. **Distribusikan seluruh folder `dist/JejakKBM`, bukan EXE sendirian**, karena file runtime pendamping berada di folder `_internal`.
 
-Saat dijalankan, aplikasi:
+Saat dijalankan tanpa konfigurasi tambahan, aplikasi memakai mode standalone:
 - Menjalankan API lokal pada alamat loopback dan port yang dipilih otomatis.
 - Menyimpan database, secret token, dan log di `%LOCALAPPDATA%\JejakKBM`.
 - Menyalin database proyek lama ke lokasi data pengguna hanya jika database tujuan belum ada; database sumber tidak dihapus atau ditimpa.
 - Membuat tabel yang belum ada dan menambahkan kolom autentikasi serta cutoff jurnal (`submitted_at`, `is_late`) secara aditif tanpa menghapus data historis.
 
-Log startup tersedia di `%LOCALAPPDATA%\JejakKBM\launcher.log`. Backup database tetap disarankan sebelum mengganti versi aplikasi.
+Jika `client_config.json` sudah menyimpan alamat server, aplikasi langsung memakai mode client: backend lokal tidak dinyalakan dan data diambil dari server pusat. Log startup tersedia di `%LOCALAPPDATA%\JejakKBM\launcher.log`. Backup database tetap disarankan sebelum mengganti versi aplikasi.
 
 ## Menyiapkan database
-Untuk mode pengembangan dari source, database berada di `jejak_kbm.db` pada folder utama proyek. Untuk EXE Windows, database aktif berada di `%LOCALAPPDATA%\JejakKBM\jejak_kbm.db`. Kedua mode tidak memakai file database di dalam `backend/`. Jangan mengedit database langsung saat aplikasi berjalan; gunakan fitur aplikasi atau utilitas backup/restore.
 
-```powershell
-& ".\.venv\Scripts\python.exe" backend/create_db.py
-```
+Tidak ada skrip pembuatan database terpisah. Tabel dan kolom yang belum ada dibuat otomatis saat backend pertama kali dijalankan:
 
-Perintah tersebut membuat file database mode pengembangan dan tabel yang belum tersedia. Skrip ini tidak boleh digunakan untuk menghapus atau membersihkan data historis. Untuk EXE, database pengguna berada di `%LOCALAPPDATA%\JejakKBM`. Jangan mengedit record saat aplikasi berjalan; buat backup sebelum melakukan pemeriksaan atau perubahan database langsung.
+- Mode pengembangan dari source: `jejak_kbm.db` di folder utama proyek.
+- Mode standalone EXE: `%LOCALAPPDATA%\JejakKBM\jejak_kbm.db`.
+- Mode server pusat: `jejak_kbm.db` di folder data server (default `%LOCALAPPDATA%\JejakKBM\server`), atau path dari `JEJAKKBM_DATABASE_PATH`.
 
-## Mengisi data contoh (opsional)
-
-Setelah database disiapkan, jalankan:
-
-```powershell
-& ".\.venv\Scripts\python.exe" backend/seed_demo.py
-```
-
-Skrip ini merupakan fixture pengembangan lama untuk membuat akun, kelas, profil guru, satu record siswa bernama, mata pelajaran, jadwal, dan penugasan piket. Skrip ini tidak menyiapkan seluruh alur absensi anonim terbaru dan akun yang dibuat belum memiliki password. Jangan jalankan pada database sekolah atau database EXE yang berisi data nyata. Untuk pengujian aplikasi saat ini, gunakan database latihan terpisah dan buat akun melalui setup awal aplikasi.
+Jangan mengedit database langsung saat aplikasi atau server berjalan. Hentikan proses terlebih dahulu, lalu buat salinan file database sebelum melakukan pemeriksaan manual.
 
 ## Menjalankan API
 
@@ -144,21 +133,15 @@ Dokumentasi API tersedia di http://127.0.0.1:8000/docs.
 | GET | /notifications?user_id=1&unread_only=true | Melihat notifikasi yang belum dibaca |
 | PUT | /notifications/{notification_id}/read?user_id=1 | Menandai notifikasi sudah dibaca |
 
-## Menjalankan tes
+## Pemeriksaan cepat server
 
-Regression test:
-
-```powershell
-& ".\.venv\Scripts\python.exe" -m pytest -q
-```
-
-Desktop acceptance test (backend runtime nyata, database sementara):
+Setelah server berjalan, periksa endpoint health dari komputer lain di jaringan yang sama:
 
 ```powershell
-& ".\.venv\Scripts\python.exe" scripts\desktop_acceptance.py
+Invoke-RestMethod http://192.168.1.10:8000/health
 ```
 
-Acceptance test menjalankan backend dalam proses terpisah dan memakai database di folder TEMP. Skenario menguji health, setup admin pertama, login/token untuk admin, petugas kelas, dan guru; pembuatan kelas, guru, mata pelajaran, jadwal, dan penugasan piket; pembuatan jurnal dan sesi pelajaran; submit yang diblokir sebelum absensi dikonfirmasi; konfirmasi roster 40 nomor (nomor tanpa pengecualian otomatis PRESENT); penolakan pengisian absensi kedua karena JP terkunci; penolakan submit saat identitas petugas tidak cocok; penolakan review oleh guru non-piket; pembatasan akses dashboard admin berdasarkan role; pengiriman jurnal; antrean pemeriksaan; persetujuan guru piket; status akhir `APPROVED`; lalu restart backend dan verifikasi login serta data tetap tersimpan. Database uji dihapus otomatis setelah selesai. Skrip ini tidak menggunakan atau mengubah database proyek maupun `%LOCALAPPDATA%\\JejakKBM`.
+Ganti alamat contoh dengan IPv4 komputer server. Dokumentasi endpoint tersedia di `http://ALAMAT-SERVER:8000/docs` selama server berjalan.
 
 ## Login pertama kali
 
@@ -194,7 +177,6 @@ Secret production wajib minimal 32 karakter. Simpan nilainya dengan aman dan gun
 - Password disimpan menggunakan PBKDF2-HMAC-SHA256. Token berlaku 8 jam; logout dan penggantian password membatalkan token lama.
 - `POST /auth/bootstrap` hanya dapat berhasil sebelum admin ber-password pertama dibuat.
 - Audit log mencatat pembuatan jurnal, sesi, absensi, pengiriman, review, revisi, penugasan piket. Hanya admin yang dapat membaca audit log.
-- Data demo dapat dibuat dengan `& ".\.venv\Scripts\python.exe" backend/seed_demo.py`; gunakan hanya pada database latihan.
 - File database lokal tidak dimasukkan ke Git.
 - Jangan gunakan data pribadi siswa sungguhan untuk pengujian.
 - Penugasan petugas utama belum menyediakan fitur pergantian petugas.
@@ -316,13 +298,13 @@ Secret production wajib minimal 32 karakter. Simpan nilainya dengan aman dan gun
 
 ## GUI Python (Flet)
 
-GUI menggunakan Python + Flet dan kode tampilannya berada di `frontend/app.py`. Dashboard admin menampilkan tiga metrik utama; label Pantauan jurnal sekolah berada di kiri dan tanggal lengkap berwarna biru di kanan. Sidebar admin dikelompokkan menjadi UMUM, PENGGUNA, JADWAL, dan LAPORAN; Mapel berada di grup JADWAL sebelum editor jadwal dan penugasan piket. Dashboard akun kelas menampilkan tabel per JP dengan pengisian materi beberapa JP sekaligus, mapel/guru otomatis dari jadwal, absensi berbasis pengecualian, dan submit setelah kelengkapan terpenuhi. Guru melihat JP yang sudah diisi sebagai terkunci dan dapat mengisi absensi jika belum dikonfirmasi. Admin memiliki Direktori akun dengan tabel terpisah untuk akun kelas dan akun guru; kolom piket hanya ada pada tabel guru dan ringkasan hari/tanggal berada di sisi kanan bagian atas. Pengelolaan akun menyediakan ubah nama, reset password, dan penghapusan permanen yang dikonfirmasi. Admin juga memiliki panel koreksi JP Draft dan laporan cutoff harian. Pada EXE Windows, Flet berjalan sebagai aplikasi desktop native; pengguna tidak perlu membuka browser atau menjalankan server secara manual. Backend FastAPI dijalankan otomatis oleh `desktop_runtime.py` pada loopback dengan port yang dipilih otomatis. Tampilan jadwal mengajar guru diperbarui otomatis setiap 30 detik dan menyediakan tombol pembaruan manual.
+GUI menggunakan Python + Flet dan kode tampilannya berada di `frontend/app.py`. Dashboard admin menampilkan tiga metrik utama; label Pantauan jurnal sekolah berada di kiri dan tanggal lengkap berwarna biru di kanan. Sidebar admin dikelompokkan menjadi UMUM, PENGGUNA, JADWAL, dan LAPORAN; Mapel berada di grup JADWAL sebelum editor jadwal dan penugasan piket. Dashboard akun kelas menampilkan tabel per JP dengan pengisian materi beberapa JP sekaligus, mapel/guru otomatis dari jadwal, absensi berbasis pengecualian, dan submit setelah kelengkapan terpenuhi. Guru melihat JP yang sudah diisi sebagai terkunci dan dapat mengisi absensi jika belum dikonfirmasi. Admin memiliki Direktori akun dengan tabel terpisah untuk akun kelas dan akun guru; kolom piket hanya ada pada tabel guru dan ringkasan hari/tanggal berada di sisi kanan bagian atas. Pengelolaan akun menyediakan ubah nama, reset password, dan penghapusan permanen yang dikonfirmasi. Admin juga memiliki panel koreksi JP Draft dan laporan cutoff harian. Pada EXE Windows, Flet berjalan sebagai aplikasi desktop native; pengguna tidak perlu membuka browser. Pada mode standalone, `desktop_runtime.py` menyalakan FastAPI pada loopback dengan port otomatis. Pada mode client, EXE hanya mengakses server pusat dan backend lokal tidak dinyalakan. Tampilan jadwal mengajar guru diperbarui otomatis setiap 30 detik dan menyediakan tombol pembaruan manual.
 
 ## Menjalankan aplikasi
 
 ### Pengguna Windows (EXE)
 
-Jalankan `dist/JejakKBM/JejakKBM.exe` dari folder hasil build. Distribusikan seluruh folder `dist/JejakKBM`, bukan EXE saja. Backend lokal dimulai otomatis; browser, terminal server, dan program pendamping tidak diperlukan. Data disimpan di `%LOCALAPPDATA%\\JejakKBM`.
+Jalankan `dist/JejakKBM/JejakKBM.exe` dari folder hasil build. Distribusikan seluruh folder `dist/JejakKBM`, bukan EXE saja. Tanpa konfigurasi tambahan, backend lokal dimulai otomatis dan data disimpan di `%LOCALAPPDATA%\JejakKBM`; browser dan program pendamping tidak diperlukan. Untuk memakai server pusat, atur alamat server melalui tombol **Ubah alamat server** di layar login atau `client_config.json` (lihat bagian mode client).
 
 Pada penggunaan pertama, buat akun admin melalui bagian **Setup awal administrator** di layar login. Jika database sudah memiliki admin, login menggunakan akun tersebut.
 
@@ -348,82 +330,110 @@ Dokumentasi API pengembangan tersedia di `http://127.0.0.1:8000/docs`. Langkah i
 
 ### Backup dan restore database SQLite
 
-Jalankan perintah dari folder utama proyek. File backup disimpan di folder `backups/` dan tidak dimasukkan ke Git.
+Tidak ada utilitas backup bawaan. Hentikan aplikasi/client dan server terlebih dahulu, lalu salin file database:
 
-Membuat backup:
+- Standalone EXE: `%LOCALAPPDATA%\JejakKBM\jejak_kbm.db`
+- Server pusat: `jejak_kbm.db` di folder data server
+- Pengembangan: `jejak_kbm.db` di folder proyek
+
+SQLite mode WAL dapat meninggalkan file `jejak_kbm.db-wal` dan `jejak_kbm.db-shm`. Setelah proses dihentikan dengan benar, salin ketiga file jika masih ada. Jangan menyalin database saat server aktif karena hasilnya bisa tidak konsisten.
+
+Untuk restore, hentikan proses, ganti file database dengan salinan backup, lalu jalankan kembali aplikasi/server. Uji dengan `PRAGMA integrity_check` jika perlu:
 
 ```powershell
-& ".\.venv\Scripts\python.exe" backend/manage_database.py backup
+& ".\.venv\Scripts\python.exe" -c "import sqlite3; print(sqlite3.connect(r'PATH\jejak_kbm.db').execute('PRAGMA integrity_check').fetchone())"
 ```
 
-Melihat daftar backup:
+**Penting:** simpan salinan backup di media penyimpanan lain. Folder lokal bukan pengganti backup eksternal.
 
-```powershell
-& ".\.venv\Scripts\python.exe" backend/manage_database.py list
+
+## Mode standalone, client, dan server pusat
+
+JejakKBM memiliki tiga mode runtime:
+
+1. **Standalone (default):** EXE menyalakan FastAPI di `127.0.0.1` dan memakai SQLite per pengguna Windows. Data tidak dibagi antar perangkat.
+2. **Client:** EXE hanya menjalankan GUI dan mengirim HTTP ke server pusat. Tidak ada backend lokal; database berada di server.
+3. **Server:** satu proses FastAPI dengan satu database dipakai semua client.
+
+### Mode client (EXE terhubung ke server)
+
+Cara termudah: jalankan EXE seperti biasa, lalu pada layar login tekan **Ubah alamat server** dan isi alamat komputer server, misalnya `http://192.168.1.10:8000`. Alamat disimpan di `%LOCALAPPDATA%\JejakKBM\client_config.json`, sehingga peluncuran berikutnya langsung memakai mode client tanpa menyalakan backend lokal.
+
+Konfigurasi juga dapat dibuat manual:
+
+```json
+{
+  "api_url": "http://192.168.1.10:8000"
+}
 ```
 
-Memulihkan backup:
+Urutan prioritas alamat server:
 
-1. Matikan server backend JejakKBM terlebih dahulu.
-2. Lihat nama file backup dengan perintah `list`.
-3. Jalankan restore menggunakan nama file yang tepat:
+1. Argumen `--server-url http://alamat:8000`
+2. Environment `JEJAKKBM_API_URL`
+3. `client_config.json`
+4. Default `http://127.0.0.1:8000`
+
+`JEJAKKBM_MODE` dapat diisi `standalone`, `client`, atau `server`. Mode `standalone` memaksa backend lokal dan mengabaikan `client_config.json`. Mode `client` membutuhkan alamat server; jika tidak ada, aplikasi menampilkan pesan kesalahan dan berhenti. Untuk kembali ke standalone, hapus `client_config.json` atau jalankan dengan `JEJAKKBM_MODE=standalone`.
+
+### Server pusat
+
+Jalankan dari folder proyek:
 
 ```powershell
-& ".\.venv\Scripts\python.exe" backend/manage_database.py restore NAMA_FILE_BACKUP.db --confirm
+& ".\.venv\Scripts\python.exe" .\server_runtime.py
 ```
 
-Sebelum mengganti database aktif, utilitas akan membuat backup pengaman dengan label `before_restore`. File backup juga diperiksa menggunakan `PRAGMA integrity_check`. Jika pemeriksaan gagal, proses restore dibatalkan dan database aktif tidak diganti.
+Default server:
 
-**Penting:** jangan hapus file backup pengaman sebelum memastikan aplikasi berjalan dan data hasil pemulihan sudah benar. Simpan salinan backup penting di media penyimpanan lain; folder backup lokal bukan pengganti backup eksternal.
+- Host `127.0.0.1`, port `8000`.
+- Database `%LOCALAPPDATA%\JejakKBM\server\jejak_kbm.db`.
+- Secret persistent dibuat otomatis di `%LOCALAPPDATA%\JejakKBM\server\.secret_key`.
+- Log di `%LOCALAPPDATA%\JejakKBM\server\server.log`.
 
-
-## Arsitektur akses Android (persiapan, APK belum diaktifkan)
-
-Aplikasi Windows saat ini memakai pola desktop lokal: EXE menyalakan FastAPI di `127.0.0.1`, lalu GUI mengakses API tersebut. Pola ini sengaja tetap dipertahankan untuk EXE.
-
-APK Android harus memakai pola client-server terpisah:
-
-- APK Flet hanya berisi antarmuka dan HTTP client.
-- FastAPI berjalan pada satu komputer/server yang dapat dijangkau perangkat Android.
-- SQLite berada di server yang sama dengan FastAPI; HP tidak menyimpan database sekolah masing-masing.
-- Semua perangkat membaca dan menulis data melalui endpoint API yang sama.
-
-Alamat server dapat ditentukan melalui `JEJAKKBM_API_URL` sebelum `ApiClient` dibuat, atau diberikan langsung ke `ApiClient(base_url=...)`. Alamat harus memakai HTTP atau HTTPS. Contoh alamat LAN untuk pengujian adalah `http://192.168.1.10:8000`; alamat tersebut hanya contoh, bukan alamat server yang sudah tersedia. Client juga dapat mengganti alamat dengan `set_base_url(...)` tanpa mengubah konfigurasi client lain.
-
-**Batas keamanan deployment:** alamat HTTP LAN hanya layak untuk pengujian pada jaringan tepercaya. Untuk akses lintas jaringan/internet, backend harus ditempatkan pada server yang dikelola, diakses melalui HTTPS dengan reverse proxy, firewall yang membatasi port, secret production yang kuat, backup terjadwal, dan pemantauan. Jangan membuka port FastAPI mentah ke internet atau menyimpan secret server di APK.
-
-**Status:** fondasi API client sudah mendukung alamat backend yang dapat dikonfigurasi. Belum ada alamat server produksi, konfigurasi server yang disimpan dari UI, backend yang dipublikasikan, atau APK yang dibangun. Build APK ditunda sampai target hosting/jaringan dan cara konfigurasi alamat server diputuskan.
-
-
-## Mode server terpusat (persiapan pengujian LAN)
-
-Mode server terpisah tersedia melalui `server_runtime.py`. Mode ini tidak mengubah EXE desktop: EXE tetap menjalankan backend lokal pada loopback dan memakai database per pengguna Windows.
-
-Sebelum menjalankan server, tentukan file database khusus server dan secret production. Contoh PowerShell (jalankan dari folder proyek):
+Pilihan konfigurasi:
 
 ```powershell
+# Folder data server lain
+& ".\.venv\Scripts\python.exe" .\server_runtime.py --data-dir "D:\JejakKBM-Server"
+
+# Port lain
+& ".\.venv\Scripts\python.exe" .\server_runtime.py --port 8080
+
+# Database absolut lewat environment
 $env:JEJAKKBM_DATABASE_PATH = "D:\JejakKBM-Server\jejak_kbm.db"
-$env:JEJAKKBM_SECRET_KEY = (& ".\.venv\Scripts\python.exe" -c "import secrets; print(secrets.token_urlsafe(48))")
-$env:JEJAKKBM_HOST = "127.0.0.1"
-$env:JEJAKKBM_PORT = "8000"
-& ".\.venv\Scripts\python.exe" .\server_runtime.py
+
+# Secret sendiri (minimal 32 karakter, harus sama setiap server dinyalakan)
+$env:JEJAKKBM_SECRET_KEY = "secret-panjang-milik-sekolah-minimal-32-karakter"
 ```
 
-Perintah tersebut membuat secret baru pada sesi PowerShell. Untuk pemakaian berulang, simpan secret secara aman di secret manager atau konfigurasi layanan server; jangan masukkan secret ke Git, APK, atau dokumentasi publik. Kehilangan secret akan membuat token login yang sudah diterbitkan tidak lagi valid.
-
-Untuk uji coba LAN yang sementara pada jaringan tepercaya, ubah host menjadi `0.0.0.0` dan tambahkan opt-in eksplisit:
+Untuk client di komputer lain, server harus mendengarkan alamat LAN. Bind non-loopback ditolak kecuali opt-in diberikan:
 
 ```powershell
-$env:JEJAKKBM_HOST = "0.0.0.0"
-$env:JEJAKKBM_ALLOW_LAN = "1"
-& ".\.venv\Scripts\python.exe" .\server_runtime.py
+& ".\.venv\Scripts\python.exe" .\server_runtime.py --host 0.0.0.0 --allow-lan --port 8000
 ```
 
-Akses dari HP menggunakan alamat IPv4 komputer server, misalnya `http://192.168.1.10:8000` (alamat contoh, bukan alamat aktual). Firewall hanya boleh mengizinkan port server pada profil jaringan privat yang sesuai. Jangan gunakan HTTP LAN untuk data sekolah sungguhan atau jaringan yang tidak tepercaya: HTTP tidak mengenkripsi token Bearer. Untuk pemakaian nyata, pasang HTTPS melalui reverse proxy, batasi akses jaringan, dan siapkan backup serta pemantauan. Jangan meneruskan port FastAPI mentah ke internet.
+Alternatif environment: `JEJAKKBM_HOST=0.0.0.0` dan `JEJAKKBM_ALLOW_LAN=1`. Buka port server hanya pada profil firewall jaringan privat. Client memakai IPv4 komputer server, misalnya `http://192.168.1.10:8000`.
 
-Server menolak konfigurasi tanpa path database absolut dan secret minimal 32 karakter. Bind non-loopback juga ditolak kecuali `JEJAKKBM_ALLOW_LAN=1` diberikan. File database server harus terpisah dari database EXE dan database development. Backup sebelum migrasi atau memindahkan data.
+EXE yang sama juga dapat menjadi server:
 
-**Status:** entry point dan validasi konfigurasi server sudah tersedia; belum ada server yang dijalankan pada jaringan, belum ada firewall atau HTTPS yang dikonfigurasi, dan APK belum dibangun.
+```powershell
+.\dist\JejakKBM\JejakKBM.exe --server --host 0.0.0.0 --allow-lan --port 8000
+```
+
+Mode ini berjalan tanpa jendela GUI; pantau `%LOCALAPPDATA%\JejakKBM\server\server.log`. Untuk demonstrasi dan pemantauan, menjalankan `server_runtime.py` dari terminal lebih mudah.
+
+Server harus tetap menyala selama client digunakan. Jika server berhenti, semua client kehilangan akses data. Jangan menjalankan dua proses server pada file database yang sama.
+
+### Keamanan dan konkurensi
+
+- HTTP LAN tidak mengenkripsi token Bearer. Gunakan hanya pada jaringan sekolah yang tepercaya. Untuk akses nyata, pasang HTTPS melalui reverse proxy, batasi firewall, dan siapkan backup serta pemantauan.
+- Jangan meneruskan port FastAPI mentah ke internet dan jangan menyimpan secret server di client.
+- SQLite dijalankan dengan mode WAL, `busy_timeout` 5 detik, dan foreign key aktif agar beberapa client dapat membaca/menulis pada jaringan kecil. Tetap gunakan satu proses server.
+- Backup file database hanya saat server berhenti; lihat bagian backup di atas.
+- Secret server harus persisten. Mengganti secret akan membuat semua token login lama tidak valid.
+
+**Status:** mode client dan server sudah diimplementasikan serta diuji lokal dengan satu server dan beberapa client HTTP yang berbagi login, jadwal, dan jurnal. Deployment LAN nyata, HTTPS, dan client Android belum disiapkan.
 
 
 ## Catatan rilis desktop dan waktu sekolah

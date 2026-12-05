@@ -78,6 +78,9 @@ class ScheduleSlot(Base):
     start_time: Mapped[str] = mapped_column(String(5), nullable=False)
     end_time: Mapped[str] = mapped_column(String(5), nullable=False)
     slot_type: Mapped[str] = mapped_column(String(20), nullable=False)
+    # Slot yang sudah dipakai jurnal tidak dihapus, hanya dinonaktifkan agar
+    # riwayat tetap valid sementara jadwal aktif bisa berubah.
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
 
 class Subject(Base):

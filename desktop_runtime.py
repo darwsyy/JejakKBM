@@ -1,4 +1,4 @@
-"""Menyiapkan backend lokal dan menjalankan GUI desktop JejakKBM."""
+"""Menyiapkan runtime JejakKBM: standalone, client server pusat, atau server."""
 
 from __future__ import annotations
 
@@ -81,8 +81,17 @@ def _load_or_create_secret(secret_path: Path) -> str:
     return secret
 
 
+def _configure_logging(data_path: Path) -> None:
+    logging.basicConfig(
+        filename=data_path / "launcher.log",
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        encoding="utf-8",
+    )
+
+
 def prepare_runtime(data_dir: Path | None = None) -> Path:
-    """Siapkan lokasi database, secret, dan log sebelum backend diimpor."""
+    """Siapkan database, secret, dan log untuk mode standalone."""
     data_path = Path(data_dir) if data_dir else get_user_data_dir()
     data_path.mkdir(parents=True, exist_ok=True)
     database_path = migrate_legacy_database(data_path)
@@ -93,15 +102,68 @@ def prepare_runtime(data_dir: Path | None = None) -> Path:
         data_path / ".secret_key"
     )
 
-    log_path = data_path / "launcher.log"
-    logging.basicConfig(
-        filename=log_path,
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(message)s",
-        encoding="utf-8",
-    )
-    logging.info("Menyiapkan runtime JejakKBM.")
+    _configure_logging(data_path)
+    logging.info("Menyiapkan runtime JejakKBM (standalone).")
     return data_path
+
+
+def prepare_client_runtime(api_url: str | None = None) -> Path:
+    """Siapkan log dan alamat server untuk client tanpa backend lokal."""
+    data_path = get_user_data_dir()
+    data_path.mkdir(parents=True, exist_ok=True)
+    _configure_logging(data_path)
+
+    from frontend.api import load_saved_api_url, normalize_api_url
+
+    candidate = api_url or os.getenv("JEJAKKBM_API_URL") or load_saved_api_url()
+    if not candidate:
+        raise RuntimeError(
+            "Mode client membutuhkan alamat server. Isi JEJAKKBM_API_URL, "
+            "jalankan dengan --server-url, atau simpan alamat melalui layar login."
+        )
+
+    normalized = normalize_api_url(candidate)
+    os.environ["JEJAKKBM_API_URL"] = normalized
+    logging.info("Menyiapkan runtime JejakKBM (client); API=%s", normalized)
+    return data_path
+
+
+def _read_argument(name: str) -> str | None:
+    arguments = sys.argv[1:]
+    for index, argument in enumerate(arguments):
+        if argument == name and index + 1 < len(arguments):
+            return arguments[index + 1]
+        if argument.startswith(f"{name}="):
+            return argument.split("=", 1)[1]
+    return None
+
+
+def _has_argument(name: str) -> bool:
+    return name in sys.argv[1:]
+
+
+def resolve_startup_mode() -> str:
+    """Pilih standalone, client, atau server dari argumen dan environment."""
+    requested = (os.getenv("JEJAKKBM_MODE") or "").strip().lower()
+    if requested not in {"", "standalone", "client", "server"}:
+        raise RuntimeError(
+            "JEJAKKBM_MODE harus bernilai standalone, client, atau server."
+        )
+
+    if requested == "server" or _has_argument("--server"):
+        return "server"
+    if requested == "client" or _has_argument("--client"):
+        return "client"
+    if requested == "standalone":
+        return "standalone"
+    if _read_argument("--server-url") or os.getenv("JEJAKKBM_API_URL"):
+        return "client"
+
+    from frontend.api import load_saved_api_url
+
+    if load_saved_api_url():
+        return "client"
+    return "standalone"
 
 
 def _add_backend_import_path() -> None:
@@ -126,6 +188,9 @@ def initialize_database() -> None:
     journal_columns = {
         column["name"] for column in inspect(engine).get_columns("daily_journals")
     }
+    schedule_slot_columns = {
+        column["name"] for column in inspect(engine).get_columns("schedule_slots")
+    }
     with engine.begin() as connection:
         if "password_hash" not in user_columns:
             connection.execute(
@@ -147,6 +212,13 @@ def initialize_database() -> None:
                 text(
                     "ALTER TABLE daily_journals ADD COLUMN "
                     "is_late BOOLEAN NOT NULL DEFAULT 0"
+                )
+            )
+        if "is_active" not in schedule_slot_columns:
+            connection.execute(
+                text(
+                    "ALTER TABLE schedule_slots ADD COLUMN "
+                    "is_active BOOLEAN NOT NULL DEFAULT 1"
                 )
             )
     logging.info("Database siap: %s", engine.url.database)
@@ -225,23 +297,41 @@ def _show_startup_error(message: str) -> None:
         print(message, file=sys.stderr)
 
 
+def _run_gui() -> None:
+    import flet as ft
+    from frontend.app import main
+
+    ft.run(
+        main,
+        name=APP_NAME,
+        view=ft.AppView.FLET_APP,
+    )
+
+
 def run_desktop_app() -> None:
-    """Entry point aplikasi Windows: backend lokal lalu GUI Flet native."""
+    """Entry point Windows: standalone, client server pusat, atau server."""
     try:
+        mode = resolve_startup_mode()
+        if mode == "server":
+            from server_runtime import run_server
+
+            run_server()
+            return
+
+        if mode == "client":
+            data_path = prepare_client_runtime(_read_argument("--server-url"))
+            logging.info("Folder data client: %s", data_path)
+            _run_gui()
+            return
+
         data_path = prepare_runtime()
         logging.info("Folder data aplikasi: %s", data_path)
         server, thread, api_url = start_backend()
         logging.info("Membuka GUI desktop; API=%s", api_url)
-
-        import flet as ft
-        from frontend.app import main
-
-        ft.run(
-            main,
-            name=APP_NAME,
-            view=ft.AppView.FLET_APP,
-        )
-        stop_backend(server, thread)
+        try:
+            _run_gui()
+        finally:
+            stop_backend(server, thread)
     except Exception as error:
         details = traceback.format_exc()
         try:
